@@ -1,0 +1,80 @@
+package com.example.claim.claim;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.PrePersist;
+import jakarta.persistence.PreUpdate;
+import jakarta.persistence.Table;
+
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+
+@Entity
+@Table(name = "claim")
+public class Claim {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(name = "claim_no", nullable = false, length = 32)
+    private String claimNo;
+
+    @Column(name = "policy_no", nullable = false, length = 32)
+    private String policyNo;
+
+    @Column(name = "claimant_name", nullable = false, length = 50)
+    private String claimantName;
+
+    @Column(name = "claim_amount", nullable = false, precision = 15, scale = 2)
+    private BigDecimal claimAmount;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "status", nullable = false, length = 20)
+    private ClaimStatus status;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private LocalDateTime createdAt;
+
+    @Column(name = "updated_at", nullable = false)
+    private LocalDateTime updatedAt;
+
+    protected Claim() {
+        // JPA 需要 no-arg constructor
+    }
+
+    public Claim(String claimNo, String policyNo, String claimantName, BigDecimal claimAmount) {
+        this.claimNo = claimNo;
+        this.policyNo = policyNo;
+        this.claimantName = claimantName;
+        this.claimAmount = claimAmount;
+        this.status = ClaimStatus.SUBMITTED;
+    }
+
+    @PrePersist
+    void onCreate() {
+        LocalDateTime now = LocalDateTime.now();
+        this.createdAt = now;
+        this.updatedAt = now;
+    }
+
+    @PreUpdate
+    void onUpdate() {
+        this.updatedAt = LocalDateTime.now();
+    }
+
+    // getters...
+    public Long getId() { return id; }
+    public String getClaimNo() { return claimNo; }
+    public String getPolicyNo() { return policyNo; }
+    public String getClaimantName() { return claimantName; }
+    public BigDecimal getClaimAmount() { return claimAmount; }
+    public ClaimStatus getStatus() { return status; }
+    public LocalDateTime getCreatedAt() { return createdAt; }
+    public LocalDateTime getUpdatedAt() { return updatedAt; }
+}
