@@ -12,6 +12,7 @@ import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDateTime;
 
 @Entity
@@ -52,7 +53,7 @@ public class Claim {
         this.claimNo = claimNo;
         this.policyNo = policyNo;
         this.claimantName = claimantName;
-        this.claimAmount = claimAmount;
+        this.claimAmount = claimAmount.setScale(2, RoundingMode.HALF_UP);
         this.status = ClaimStatus.SUBMITTED;
     }
 
