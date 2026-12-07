@@ -1,0 +1,79 @@
+package com.example.claim.claim;
+
+import com.example.claim.claim.dto.ClaimResponse;
+import com.example.claim.claim.dto.CreateClaimRequest;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+
+import java.math.BigDecimal;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class ClaimServiceTest {
+
+    private ClaimRepository claimRepository;
+    private ClaimService claimService;
+
+    @BeforeEach
+    void setUp() {
+        claimRepository = mock(ClaimRepository.class);
+        claimService = new ClaimService(claimRepository, new ClaimMapper());
+    }
+
+    @Test
+    void create_generatesClaimNo_andSetsSubmittedStatus() {
+        CreateClaimRequest request =
+                new CreateClaimRequest("P2026001", "王小明", new BigDecimal("12500.5"));
+
+        when(claimRepository.save(any(Claim.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        ClaimResponse response = claimService.create(request);
+
+        ArgumentCaptor<Claim> captor = ArgumentCaptor.forClass(Claim.class);
+        verify(claimRepository).save(captor.capture());
+        Claim saved = captor.getValue();
+
+        assertThat(saved.getClaimNo()).startsWith("CLM");
+        assertThat(saved.getClaimNo()).hasSize(19);
+        assertThat(saved.getStatus()).isEqualTo(ClaimStatus.SUBMITTED);
+        assertThat(saved.getClaimAmount()).isEqualByComparingTo("12500.50");
+        assertThat(saved.getClaimAmount().scale()).isEqualTo(2);
+
+        assertThat(response.claimNo()).isEqualTo(saved.getClaimNo());
+        assertThat(response.status()).isEqualTo(ClaimStatus.SUBMITTED);
+    }
+
+    @Test
+    void create_doesNotTrustClientSuppliedFields() {
+        CreateClaimRequest request =
+                new CreateClaimRequest("P2026002", "陳大文", new BigDecimal("1.00"));
+
+        when(claimRepository.save(any(Claim.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        claimService.create(request);
+
+        ArgumentCaptor<Claim> captor = ArgumentCaptor.forClass(Claim.class);
+        verify(claimRepository).save(captor.capture());
+
+        // 初始狀態一定由系統決定，不是 client 決定
+        assertThat(captor.getValue().getStatus()).isEqualTo(ClaimStatus.SUBMITTED);
+    }
+
+    @Test
+    void getById_throwsClaimNotFound_whenMissing() {
+        when(claimRepository.findById(999_999L)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> claimService.getById(999_999L))
+                .isInstanceOf(ClaimNotFoundException.class)
+                .hasMessageContaining("999999");
+    }
+}

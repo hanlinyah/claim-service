@@ -1,5 +1,6 @@
 package com.example.claim.claim;
 
+import com.example.claim.claim.dto.ClaimResponse;
 import com.example.claim.claim.dto.CreateClaimRequest;
 import com.example.claim.common.ApiResponse;
 import jakarta.validation.Valid;
@@ -25,17 +26,17 @@ public class ClaimController {
     }
 
     @PostMapping
-    public ResponseEntity<ApiResponse<Claim>> create(@Valid @RequestBody CreateClaimRequest request) {
-        Claim created = claimService.create(request);
+    public ResponseEntity<ApiResponse<ClaimResponse>> create(@Valid @RequestBody CreateClaimRequest request) {
+        ClaimResponse created = claimService.create(request);
         URI location = ServletUriComponentsBuilder.fromCurrentRequest()
                 .path("/{id}")
-                .buildAndExpand(created.getId())
+                .buildAndExpand(created.id())
                 .toUri();
         return ResponseEntity.created(location).body(ApiResponse.ok(created));
     }
 
     @GetMapping("/{id}")
-    public ApiResponse<Claim> getById(@PathVariable Long id) {
+    public ApiResponse<ClaimResponse> getById(@PathVariable Long id) {
         return ApiResponse.ok(claimService.getById(id));
     }
 }

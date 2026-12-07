@@ -1,5 +1,6 @@
 package com.example.claim.claim;
 
+import com.example.claim.claim.dto.ClaimResponse;
 import com.example.claim.claim.dto.CreateClaimRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -12,25 +13,29 @@ import java.util.UUID;
 public class ClaimService {
 
     private final ClaimRepository claimRepository;
+    private final ClaimMapper claimMapper;
 
-    public ClaimService(ClaimRepository claimRepository) {
+    public ClaimService(ClaimRepository claimRepository, ClaimMapper claimMapper) {
         this.claimRepository = claimRepository;
+        this.claimMapper = claimMapper;
     }
 
     @Transactional
-    public Claim create(CreateClaimRequest request) {
+    public ClaimResponse create(CreateClaimRequest request) {
         Claim claim = new Claim(
                 generateClaimNo(),
                 request.policyNo(),
                 request.claimantName(),
                 request.claimAmount()
         );
-        return claimRepository.save(claim);
+        Claim saved = claimRepository.save(claim);
+        return claimMapper.toResponse(saved);
     }
 
     @Transactional(readOnly = true)
-    public Claim getById(Long id) {
+    public ClaimResponse getById(Long id) {
         return claimRepository.findById(id)
+                .map(claimMapper::toResponse)
                 .orElseThrow(() -> new ClaimNotFoundException(id));
     }
 
