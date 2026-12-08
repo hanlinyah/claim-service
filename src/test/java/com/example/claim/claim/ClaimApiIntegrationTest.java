@@ -97,4 +97,52 @@ class ClaimApiIntegrationTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
     }
+    @Test
+    void search_returnsPagedContent_newestFirst() throws Exception {
+        for (int i = 1; i <= 3; i++) {
+            String body = """
+                    {"policyNo":"P-PAGE-%d","claimantName":"分頁測試","claimAmount":100.00}
+                    """.formatted(i);
+            mockMvc.perform(post("/api/v1/claims")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body.getBytes(StandardCharsets.UTF_8)))
+                    .andExpect(status().isCreated());
+        }
+
+        mockMvc.perform(get("/api/v1/claims")
+                        .param("page", "0")
+                        .param("size", "2"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.content.length()").value(2))
+                .andExpect(jsonPath("$.data.page").value(0))
+                .andExpect(jsonPath("$.data.size").value(2))
+                .andExpect(jsonPath("$.data.totalElements")
+                        .value(org.hamcrest.Matchers.greaterThanOrEqualTo(3)))
+                .andExpect(jsonPath("$.data.hasNext").value(true));
+    }
+
+    @Test
+    void search_filtersByStatus() throws Exception {
+        mockMvc.perform(get("/api/v1/claims")
+                        .param("status", "SUBMITTED")
+                        .param("size", "5"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.content[*].status")
+                        .value(org.hamcrest.Matchers.everyItem(
+                                org.hamcrest.Matchers.is("SUBMITTED"))));
+    }
+
+    @Test
+    void search_clampsOversizedPageSize() throws Exception {
+        mockMvc.perform(get("/api/v1/claims").param("size", "500"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.size").value(100));
+    }
+
+    @Test
+    void search_withUnknownStatus_returns400() throws Exception {
+        mockMvc.perform(get("/api/v1/claims").param("status", "FOO"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+    }
 }

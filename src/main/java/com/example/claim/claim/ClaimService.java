@@ -9,11 +9,19 @@ import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.UUID;
 
+import com.example.claim.common.PageResponse;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
+
 @Service
 public class ClaimService {
 
     private final ClaimRepository claimRepository;
     private final ClaimMapper claimMapper;
+    private static final int MAX_PAGE_SIZE = 100;
+    private static final String DEFAULT_SORT_PROPERTY = "createdAt";
 
     public ClaimService(ClaimRepository claimRepository, ClaimMapper claimMapper) {
         this.claimRepository = claimRepository;
@@ -43,5 +51,24 @@ public class ClaimService {
         String date = LocalDate.now().format(DateTimeFormatter.BASIC_ISO_DATE);
         String suffix = UUID.randomUUID().toString().substring(0, 8).toUpperCase();
         return "CLM" + date + suffix;
+    }
+
+    @Transactional(readOnly = true)
+    public PageResponse<ClaimResponse> search(ClaimStatus status, int page, int size) {
+        int safePage = Math.max(page, 0);
+        int safeSize = Math.min(Math.max(size, 1), MAX_PAGE_SIZE);
+
+        Pageable pageable = PageRequest.of(
+                safePage,
+                safeSize,
+                Sort.by(Sort.Direction.DESC, DEFAULT_SORT_PROPERTY)
+                        .and(Sort.by(Sort.Direction.DESC, "id"))
+        );
+
+        Page<Claim> result = (status == null)
+                ? claimRepository.findAll(pageable)
+                : claimRepository.findByStatus(status, pageable);
+
+        return PageResponse.from(result.map(claimMapper::toResponse));
     }
 }
