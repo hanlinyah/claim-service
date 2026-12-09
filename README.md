@@ -1,0 +1,221 @@
+# claim-service
+
+保險理賠案件服務。以理賠案件為主線的 Spring Boot 後端練習專案。
+
+以「理賠案件」為主線，逐步實作 CRUD、分頁與索引、狀態機、併發派案、稽核、Redis 快取、
+冪等給付、Docker 與 CI。每個階段都附測試與筆記，方便回顧設計決策。
+
+- 目前進度：Week 1（Claim CRUD、分頁、索引、整合測試）
+- 版本：`v0.1.0`
+
+## 技術棧
+
+| 分類 | 使用 |
+|---|---|
+| 語言 / JDK | Java 21（Temurin 21.0.13.1） |
+| 框架 | Spring Boot 4.2.0、Spring MVC、Spring Data JPA（Hibernate） |
+| 資料庫 | MySQL 8.4（Docker） |
+| 快取 | Redis 7.4（Docker，Week 2 啟用） |
+| Schema 管理 | Flyway（`ddl-auto=validate`） |
+| 測試 | JUnit 5、AssertJ、Mockito、Testcontainers 2.0.5 |
+| 建置 | Maven 3.9（Wrapper） |
+| 環境 | Windows 11 + Git Bash + Eclipse 4.41（Spring Tools 4） |
+
+## 架構
+
+```
+Client
+  │ HTTP / JSON
+  ▼
+ClaimController ── 只負責 HTTP 語意（201 + Location、200、錯誤交給 advice）
+  ▼
+ClaimService ───── 交易邊界（@Transactional）、業務規則、組 DTO
+  ├── ClaimRepository ── Spring Data JPA
+  └── ClaimMapper ────── Claim → ClaimResponse
+  ▼
+MySQL 8.4（schema 由 Flyway 管理）
+```
+
+設計原則：
+
+- **交易邊界在 Service**：一個業務用例一個交易；Controller 不開交易。
+- **對外只回 DTO**：`open-in-view=false`，entity 離開 Service 即 detached，
+  lazy 關聯不會在序列化時爆掉，API 契約也不被 DB schema 綁死。
+- **錯誤回應一致**：所有錯誤都由 `GlobalExceptionHandler` 轉成同一個 envelope。
+
+## API
+
+| Method | Path | 說明 | 成功狀態 |
+|---|---|---|---|
+| POST | `/api/v1/claims` | 建立理賠案件 | `201` + `Location` |
+| GET | `/api/v1/claims/{id}` | 查詢單筆 | `200` |
+| GET | `/api/v1/claims?status=&page=&size=` | 分頁查詢 | `200` |
+| GET | `/actuator/health` | 健康檢查（DB、Redis） | `200` |
+
+### 回應格式
+
+```json
+{
+  "code": "OK",
+  "message": "success",
+  "data": { }
+}
+```
+
+| code | HTTP | 情境 |
+|---|---|---|
+| `OK` | 200 / 201 | 成功 |
+| `VALIDATION_FAILED` | 400 | Bean Validation 失敗（欄位錯誤） |
+| `INVALID_REQUEST` | 400 | JSON 格式錯誤、參數型別錯誤（例：`status=FOO`） |
+| `CLAIM_NOT_FOUND` | 404 | 查無此 id |
+| `DUPLICATE_CLAIM_NO` | 409 | 違反唯一鍵 |
+| `INTERNAL_ERROR` | 500 | 未預期錯誤（不洩漏 stack trace） |
+
+### 分頁規則
+
+- `page` 從 **0** 開始（Spring Data 慣例），預設 `0`
+- `size` 預設 `20`，上限 `100`（超出會夾住，不回 400）
+- 排序固定 `createdAt DESC, id DESC`（以 `id` 當 tie-breaker，避免同時間資料在翻頁時重複或遺漏）
+- `status` 可選，值為 `SUBMITTED`、`UNDER_REVIEW`、`APPROVED`、`REJECTED`、`PAID`
+
+### 範例
+
+```bash
+# 建立（中文姓名請用 UTF-8 檔案，見「本機踩坑備忘」）
+curl.exe -i -X POST http://localhost:8080/api/v1/claims \
+  -H "Content-Type: application/json" \
+  --data-binary @http/create-claim.json
+
+# 查詢單筆
+curl.exe http://localhost:8080/api/v1/claims/1
+
+# 分頁 + 狀態篩選
+curl.exe "http://localhost:8080/api/v1/claims?status=SUBMITTED&page=0&size=5"
+
+# 錯誤案例：參數型別錯誤 → 400 INVALID_REQUEST
+curl.exe -i "http://localhost:8080/api/v1/claims?status=FOO"
+```
+
+`http/create-claim.json`：
+
+```json
+{"policyNo":"P2026001","claimantName":"王小明","claimAmount":12500.50}
+```
+
+## 本機啟動
+
+前置：JDK 21、Docker Desktop（Linux containers）。
+
+```bash
+docker compose up -d          # MySQL 3306、Redis 6379
+./mvnw.cmd spring-boot:run
+
+curl.exe http://localhost:8080/actuator/health
+```
+
+環境變數（都有預設值，不設也能跑）：
+
+| 變數 | 預設 |
+|---|---|
+| `DB_URL` | `jdbc:mysql://localhost:3306/claim?...` |
+| `DB_USERNAME` | `claim` |
+| `DB_PASSWORD` | `claim` |
+| `REDIS_HOST` | `localhost` |
+| `REDIS_PORT` | `6379` |
+
+## 測試
+
+```bash
+./mvnw.cmd -B verify          # 全部（16 支）
+./mvnw.cmd -B -Dtest=ClaimServiceTest test
+./mvnw.cmd -B -Dtest=ClaimApiIntegrationTest#search_filtersByStatus test
+```
+
+- **不需要先 `docker compose up`**：Testcontainers 會自己起 `mysql:8.4` 容器，Flyway 在容器內重建 schema。
+- 只需要 **Docker 在執行**。
+- 測試分層：
+  - `ClaimServiceTest`：純單元測試（Mockito，不啟動 Spring，毫秒級）
+  - `ClaimApiIntegrationTest`：`@SpringBootTest` + MockMvc + 真 MySQL（HTTP 語意、序列化、交易）
+  - `ClaimRepositoryTest`：真 MySQL 的約束驗證（unique key、DECIMAL scale）
+  - `ClaimServiceApplicationTests`：context 載入 + schema validate
+
+## 資料庫
+
+- Schema 由 Flyway 管理，`spring.jpa.hibernate.ddl-auto=validate`
+- `V1__create_claim.sql`：建立 `claim` 表
+- `V2__add_claim_indexes.sql`：`(status, created_at)`、`(created_at)` 索引
+- **已套用的 migration 不可修改**；任何變更都要新增 `V{n}__*.sql`
+- 索引設計與 `EXPLAIN` 前後對照：見 [`docs/explain-notes.md`](docs/explain-notes.md)
+
+本機重置資料庫：
+
+```bash
+docker compose down -v
+docker compose up -d
+```
+
+## 目錄結構
+
+```
+claim-service/
+├── docs/
+│   ├── explain-notes.md        # EXPLAIN 前後對照
+│   ├── tech-notes-w1.md        # W1 技術重點
+│   └── week1-review.md         # W1 回顧
+├── http/
+│   └── create-claim.json       # UTF-8 測試 payload
+├── src/main/java/com/example/claim/
+│   ├── claim/                  # Claim 領域（entity、service、controller、mapper、dto）
+│   └── common/                 # ApiResponse、PageResponse、ErrorCode、例外處理
+├── src/main/resources/
+│   ├── application.yml
+│   └── db/migration/           # Flyway
+├── src/test/java/com/example/claim/
+│   └── support/MySqlTestcontainers.java
+├── docker-compose.yml
+└── pom.xml
+```
+
+## 本機踩坑備忘（Windows / Git Bash）
+
+| 症狀 | 原因 | 解法 |
+|---|---|---|
+| `curl -d '{"claimantName":"王小明"}'` → `Invalid UTF-8 start byte 0xa4` | `curl.exe` 是原生程式，命令列參數被轉成 ANSI（CP950/Big5） | 用 UTF-8 檔 + `--data-binary @file` |
+| mysql CLI 中文顯示亂碼、中文條件查不到但**不報錯** | client 字集 fallback 成 `latin1`（container 無 `LANG`） | `--default-character-set=utf8mb4` |
+| 想驗證編碼是否正確 | `HEX()` 只看 bytes，看不出字集標籤 | 用 `LENGTH()` + `CHAR_LENGTH()`：中文應為 `3 × 字數` |
+| Eclipse `pom.xml` 紅叉 `cvc-elt.1.a` | XML Language Server schema 驗證 | 不影響 Maven；可關閉外部資源驗證 |
+
+CLI 小抄：
+
+```bash
+alias claimdb='docker exec -i claim-mysql mysql -uclaim -pclaim --default-character-set=utf8mb4 claim'
+claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
+```
+
+## 設計取捨（為什麼這樣做）
+
+| 決策 | 理由 |
+|---|---|
+| Service 回 DTO，不回 entity | `open-in-view=false`、避免 lazy 序列化問題、API 契約與 schema 解耦 |
+| 自訂 `PageResponse`，不回 `Page` | `PageImpl` 的 JSON 結構不穩定，且會暴露 `pageable`、`sort` 等內部欄位 |
+| 金額在 `Claim` 建構子 `setScale(2, HALF_UP)` | DB 的 `DECIMAL(15,2)` 只是保底；避免「回應值」與「入庫值」不一致 |
+| `size` 夾在 1–100 | 防止 `size=1000000` 打爆 DB 與記憶體 |
+| 查詢用 `@Transactional(readOnly = true)` | 關閉 dirty checking、允許唯讀連線路由 |
+| `ddl-auto=validate` + Flyway | schema 變更可追蹤、可重現；`validate` 只防呆（不驗 precision / unique / index） |
+
+## 已知限制與後續
+
+- `status` 尚無狀態機，目前任何人都能直接改（Week 2）
+- 無樂觀鎖，併發更新會 lost update（Week 2）
+- 無稽核紀錄、無派案機制（Week 2）
+- `claimNo` 以 UUID 產生，不可排序、無業務語意（Week 3）
+- Redis 已配置但尚未用於快取（Week 2）
+- 無 Dockerfile、無 CI、無 OpenAPI 文件（Week 3–4）
+- `docker-compose.yml` 的密碼為練習用固定值，正式環境需外部化
+- `/actuator/health` 目前 `show-details: always`，正式環境應關閉
+
+## 相關文件
+
+- [`docs/explain-notes.md`](docs/explain-notes.md)：索引與 `EXPLAIN` 實測
+- [`docs/tech-notes-w1.md`](docs/tech-notes-w1.md)：Week 1 技術重點整理
+- [`docs/week1-review.md`](docs/week1-review.md)：Week 1 回顧與技術債
