@@ -83,4 +83,16 @@ public class ClaimService {
 
         return claimMapper.toResponse(claim);
     }
+    
+    @Transactional
+    public ClaimResponse assign(Long id, String assignee) {
+        Claim claim = claimRepository.findById(id)
+                .orElseThrow(() -> new ClaimNotFoundException(id));
+
+        claim.assignTo(assignee);
+
+        claimRepository.flush();   // 讓 version 進版並回填，回應才是 DB 的結果
+
+        return claimMapper.toResponse(claim);
+    }
 }

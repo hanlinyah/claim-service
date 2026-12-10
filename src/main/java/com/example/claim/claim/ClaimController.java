@@ -2,6 +2,7 @@ package com.example.claim.claim;
 
 import com.example.claim.claim.dto.ClaimResponse;
 import com.example.claim.claim.dto.CreateClaimRequest;
+import com.example.claim.claim.dto.AssignClaimRequest;
 import com.example.claim.claim.dto.ChangeClaimStatusRequest;
 import com.example.claim.common.ApiResponse;
 import com.example.claim.common.PageResponse;
@@ -60,5 +61,13 @@ public class ClaimController {
             @Valid @RequestBody ChangeClaimStatusRequest request
     ) {
         return ApiResponse.ok(claimService.changeStatus(id, request.status()));
+    }
+    
+    @PostMapping("/{id}/assign")
+    public ApiResponse<ClaimResponse> assign(
+            @PathVariable Long id,
+            @Valid @RequestBody AssignClaimRequest request
+    ) {
+        return ApiResponse.ok(claimService.assign(id, request.assignee()));
     }
 }

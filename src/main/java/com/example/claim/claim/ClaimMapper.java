@@ -14,6 +14,7 @@ public class ClaimMapper {
                 claim.getClaimantName(),
                 claim.getClaimAmount(),
                 claim.getStatus(),
+                claim.getAssignee(),
                 claim.getVersion(),
                 claim.getCreatedAt(),
                 claim.getUpdatedAt()

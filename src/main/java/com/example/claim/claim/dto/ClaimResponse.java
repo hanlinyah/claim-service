@@ -12,6 +12,7 @@ public record ClaimResponse(
         String claimantName,
         BigDecimal claimAmount,
         ClaimStatus status,
+        String assignee,
         Long version,
         LocalDateTime createdAt,
         LocalDateTime updatedAt

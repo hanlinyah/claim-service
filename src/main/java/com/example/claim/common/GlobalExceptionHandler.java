@@ -1,5 +1,7 @@
 package com.example.claim.common;
 
+import com.example.claim.claim.ClaimAlreadyAssignedException;
+import com.example.claim.claim.ClaimNotAssignableException;
 import com.example.claim.claim.ClaimNotFoundException;
 import com.example.claim.claim.InvalidClaimStatusTransitionException;
 import org.slf4j.Logger;
@@ -70,6 +72,20 @@ public class GlobalExceptionHandler {
         log.warn("malformed request body: {}", ex.getMostSpecificCause().getMessage());
         return ResponseEntity.badRequest()
                 .body(ApiResponse.error(ErrorCode.INVALID_REQUEST, "請求內容格式錯誤，請確認 JSON 格式與 UTF-8 編碼"));
+    }
+    
+    @ExceptionHandler(ClaimAlreadyAssignedException.class)
+    public ResponseEntity<ApiResponse<Void>> handleAlreadyAssigned(ClaimAlreadyAssignedException ex) {
+        log.warn("claim already assigned: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ApiResponse.error(ErrorCode.CLAIM_ALREADY_ASSIGNED, ex.getMessage()));
+    }
+
+    @ExceptionHandler(ClaimNotAssignableException.class)
+    public ResponseEntity<ApiResponse<Void>> handleNotAssignable(ClaimNotAssignableException ex) {
+        log.warn("claim not assignable: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ApiResponse.error(ErrorCode.CLAIM_NOT_ASSIGNABLE, ex.getMessage()));
     }
 
     @ExceptionHandler(Exception.class)

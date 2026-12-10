@@ -39,6 +39,9 @@ public class Claim {
     @Enumerated(EnumType.STRING)
     @Column(name = "status", nullable = false, length = 20)
     private ClaimStatus status;
+    
+    @Column(name = "assignee", length = 50)
+    private String assignee;
 
     @Column(name = "created_at", nullable = false, updatable = false)
     private LocalDateTime createdAt;
@@ -68,6 +71,19 @@ public class Claim {
         }
         this.status = target;
     }
+    /**
+     * 派案：只允許「已送出且尚未指派」的案件。
+     * 派案不等於開始審核，狀態仍由 changeStatus 管理。
+     */
+    public void assignTo(String assignee) {
+        if (this.assignee != null) {
+            throw new ClaimAlreadyAssignedException(this.id, this.assignee);
+        }
+        if (this.status != ClaimStatus.SUBMITTED) {
+            throw new ClaimNotAssignableException(this.id, this.status);
+        }
+        this.assignee = assignee;
+    }
 
     public Long getVersion() {
         return version;
@@ -92,6 +108,7 @@ public class Claim {
     public String getClaimantName() { return claimantName; }
     public BigDecimal getClaimAmount() { return claimAmount; }
     public ClaimStatus getStatus() { return status; }
+    public String getAssignee() { return assignee; }
     public LocalDateTime getCreatedAt() { return createdAt; }
     public LocalDateTime getUpdatedAt() { return updatedAt; }
 }

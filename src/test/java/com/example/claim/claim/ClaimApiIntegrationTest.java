@@ -202,4 +202,82 @@ class ClaimApiIntegrationTest {
                         .content("{\"status\":\"CANCELLED\"}".getBytes(StandardCharsets.UTF_8)))
                 .andExpect(status().isBadRequest());
     }
+    private long createClaim() throws Exception {
+        MvcResult created = mockMvc.perform(post("/api/v1/claims")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(CREATE_BODY.getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isCreated())
+                .andReturn();
+        Number id = JsonPath.read(
+                created.getResponse().getContentAsString(StandardCharsets.UTF_8), "$.data.id");
+        return id.longValue();
+    }
+
+    @Test
+    void assign_returns200_withAssignee_andKeepsSubmittedStatus() throws Exception {
+        long id = createClaim();
+
+        mockMvc.perform(post("/api/v1/claims/{id}/assign", id)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"assignee\":\"adjuster-001\"}".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.assignee").value("adjuster-001"))
+                .andExpect(jsonPath("$.data.status").value("SUBMITTED"))
+                .andExpect(jsonPath("$.data.version").value(1));
+    }
+
+    @Test
+    void assignTwice_returns409_withAlreadyAssignedCode() throws Exception {
+        long id = createClaim();
+        String first = "{\"assignee\":\"adjuster-001\"}";
+
+        mockMvc.perform(post("/api/v1/claims/{id}/assign", id)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(first.getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/v1/claims/{id}/assign", id)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"assignee\":\"adjuster-002\"}".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("CLAIM_ALREADY_ASSIGNED"));
+    }
+
+    @Test
+    void assignPaidClaim_returns409_withNotAssignableCode() throws Exception {
+        long id = createClaim();
+
+        for (String next : new String[]{"UNDER_REVIEW", "APPROVED", "PAID"}) {
+            mockMvc.perform(patch("/api/v1/claims/{id}/status", id)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(("{\"status\":\"" + next + "\"}").getBytes(StandardCharsets.UTF_8)))
+                    .andExpect(status().isOk());
+        }
+
+        mockMvc.perform(post("/api/v1/claims/{id}/assign", id)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"assignee\":\"adjuster-001\"}".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("CLAIM_NOT_ASSIGNABLE"));
+    }
+
+    @Test
+    void assignWithBlankAssignee_returns400() throws Exception {
+        long id = createClaim();
+
+        mockMvc.perform(post("/api/v1/claims/{id}/assign", id)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"assignee\":\"   \"}".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+    }
+
+    @Test
+    void assignUnknownId_returns404() throws Exception {
+        mockMvc.perform(post("/api/v1/claims/{id}/assign", 999_999L)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"assignee\":\"adjuster-001\"}".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("CLAIM_NOT_FOUND"));
+    }
 }

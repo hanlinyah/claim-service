@@ -1,0 +1,2 @@
+ALTER TABLE claim
+    ADD COLUMN assignee VARCHAR(50) NULL AFTER status;
