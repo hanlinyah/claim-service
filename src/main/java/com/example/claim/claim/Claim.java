@@ -10,6 +10,7 @@ import jakarta.persistence.Id;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
+import jakarta.persistence.Version;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -44,6 +45,10 @@ public class Claim {
 
     @Column(name = "updated_at", nullable = false)
     private LocalDateTime updatedAt;
+    
+    @Version
+    @Column(name = "version", nullable = false)
+    private Long version;
 
     protected Claim() {
         // JPA 需要 no-arg constructor
@@ -55,6 +60,17 @@ public class Claim {
         this.claimantName = claimantName;
         this.claimAmount = claimAmount.setScale(2, RoundingMode.HALF_UP);
         this.status = ClaimStatus.SUBMITTED;
+    }
+    
+    public void changeStatus(ClaimStatus target) {
+        if (!this.status.canTransitionTo(target)) {
+            throw new InvalidClaimStatusTransitionException(this.status, target);
+        }
+        this.status = target;
+    }
+
+    public Long getVersion() {
+        return version;
     }
 
     @PrePersist

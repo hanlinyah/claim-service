@@ -1,9 +1,11 @@
 package com.example.claim.common;
 
 import com.example.claim.claim.ClaimNotFoundException;
+import com.example.claim.claim.InvalidClaimStatusTransitionException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -47,6 +49,19 @@ public class GlobalExceptionHandler {
         log.warn("data integrity violation", ex);
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(ApiResponse.error(ErrorCode.DUPLICATE_CLAIM_NO, "資料重複或違反資料庫限制"));
+    }
+    @ExceptionHandler(InvalidClaimStatusTransitionException.class)
+    public ResponseEntity<ApiResponse<Void>> handleInvalidTransition(InvalidClaimStatusTransitionException ex) {
+        log.warn("invalid status transition: {} -> {}", ex.getFrom(), ex.getTo());
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ApiResponse.error(ErrorCode.INVALID_STATUS_TRANSITION, ex.getMessage()));
+    }
+
+    @ExceptionHandler(ObjectOptimisticLockingFailureException.class)
+    public ResponseEntity<ApiResponse<Void>> handleOptimisticLock(ObjectOptimisticLockingFailureException ex) {
+        log.warn("optimistic lock conflict: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ApiResponse.error(ErrorCode.CONCURRENT_UPDATE, "資料已被其他人更新，請重新取得後再試"));
     }
     
     @ExceptionHandler(HttpMessageNotReadableException.class)

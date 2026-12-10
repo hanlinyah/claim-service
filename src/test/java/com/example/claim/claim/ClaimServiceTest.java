@@ -76,4 +76,17 @@ class ClaimServiceTest {
                 .isInstanceOf(ClaimNotFoundException.class)
                 .hasMessageContaining("999999");
     }
+    @Test
+    void changeStatus_throwsWhenTransitionIsIllegal() {
+        Claim paid = new Claim("CLM-PAID-0001", "P1", "王小明", new BigDecimal("100.00"));
+        paid.changeStatus(ClaimStatus.UNDER_REVIEW);
+        paid.changeStatus(ClaimStatus.APPROVED);
+        paid.changeStatus(ClaimStatus.PAID);
+
+        when(claimRepository.findById(1L)).thenReturn(Optional.of(paid));
+
+        assertThatThrownBy(() -> claimService.changeStatus(1L, ClaimStatus.SUBMITTED))
+                .isInstanceOf(InvalidClaimStatusTransitionException.class)
+                .hasMessageContaining("PAID");
+    }
 }

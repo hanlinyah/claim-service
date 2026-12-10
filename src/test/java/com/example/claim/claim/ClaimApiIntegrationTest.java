@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -144,5 +145,58 @@ class ClaimApiIntegrationTest {
         mockMvc.perform(get("/api/v1/claims").param("status", "FOO"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
+    }
+    @Test
+    void changeStatus_returns200_andIncrementsVersion() throws Exception {
+        MvcResult created = mockMvc.perform(post("/api/v1/claims")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(CREATE_BODY.getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isCreated())
+                .andReturn();
+
+        Number id = JsonPath.read(
+                created.getResponse().getContentAsString(StandardCharsets.UTF_8), "$.data.id");
+
+        mockMvc.perform(patch("/api/v1/claims/{id}/status", id.longValue())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"UNDER_REVIEW\"}".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("UNDER_REVIEW"))
+                .andExpect(jsonPath("$.data.version").value(1));
+    }
+
+    @Test
+    void changeStatus_illegalTransition_returns409() throws Exception {
+        MvcResult created = mockMvc.perform(post("/api/v1/claims")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(CREATE_BODY.getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isCreated())
+                .andReturn();
+
+        Number id = JsonPath.read(
+                created.getResponse().getContentAsString(StandardCharsets.UTF_8), "$.data.id");
+
+        mockMvc.perform(patch("/api/v1/claims/{id}/status", id.longValue())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"PAID\"}".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("INVALID_STATUS_TRANSITION"));
+    }
+
+    @Test
+    void changeStatus_unknownId_returns404() throws Exception {
+        mockMvc.perform(patch("/api/v1/claims/{id}/status", 999_999L)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"UNDER_REVIEW\"}".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("CLAIM_NOT_FOUND"));
+    }
+
+    @Test
+    void changeStatus_unknownStatus_returns400() throws Exception {
+        mockMvc.perform(patch("/api/v1/claims/{id}/status", 1L)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"CANCELLED\"}".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isBadRequest());
     }
 }

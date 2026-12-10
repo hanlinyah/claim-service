@@ -71,4 +71,16 @@ public class ClaimService {
 
         return PageResponse.from(result.map(claimMapper::toResponse));
     }
+    
+    @Transactional
+    public ClaimResponse changeStatus(Long id, ClaimStatus target) {
+        Claim claim = claimRepository.findById(id)
+                .orElseThrow(() -> new ClaimNotFoundException(id));
+
+        claim.changeStatus(target);
+        
+        claimRepository.flush();   // 讓 version / updated_at 真正寫進 DB，並回填到 entity
+
+        return claimMapper.toResponse(claim);
+    }
 }
