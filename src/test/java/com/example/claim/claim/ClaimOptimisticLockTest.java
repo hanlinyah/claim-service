@@ -32,7 +32,8 @@ class ClaimOptimisticLockTest {
 
         // 第一個人先更新成功 → version 0 變 1
         first.changeStatus(ClaimStatus.UNDER_REVIEW);
-        claimRepository.saveAndFlush(first);
+        Claim firstSaved = claimRepository.saveAndFlush(first);
+        assertThat(firstSaved.getVersion()).isEqualTo(1L);
 
         // 第二個人拿舊快照更新 → UPDATE ... WHERE version = 0 → 影響 0 列 → 例外
         second.changeStatus(ClaimStatus.UNDER_REVIEW);

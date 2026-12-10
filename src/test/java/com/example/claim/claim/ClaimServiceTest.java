@@ -32,13 +32,13 @@ class ClaimServiceTest {
         CreateClaimRequest request =
                 new CreateClaimRequest("P2026001", "王小明", new BigDecimal("12500.5"));
 
-        when(claimRepository.save(any(Claim.class)))
+        when(claimRepository.saveAndFlush(any(Claim.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
         ClaimResponse response = claimService.create(request);
 
         ArgumentCaptor<Claim> captor = ArgumentCaptor.forClass(Claim.class);
-        verify(claimRepository).save(captor.capture());
+        verify(claimRepository).saveAndFlush(captor.capture());
         Claim saved = captor.getValue();
 
         assertThat(saved.getClaimNo()).startsWith("CLM");
@@ -56,13 +56,13 @@ class ClaimServiceTest {
         CreateClaimRequest request =
                 new CreateClaimRequest("P2026002", "陳大文", new BigDecimal("1.00"));
 
-        when(claimRepository.save(any(Claim.class)))
+        when(claimRepository.saveAndFlush(any(Claim.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
         claimService.create(request);
 
         ArgumentCaptor<Claim> captor = ArgumentCaptor.forClass(Claim.class);
-        verify(claimRepository).save(captor.capture());
+        verify(claimRepository).saveAndFlush(captor.capture());
 
         // 初始狀態一定由系統決定，不是 client 決定
         assertThat(captor.getValue().getStatus()).isEqualTo(ClaimStatus.SUBMITTED);

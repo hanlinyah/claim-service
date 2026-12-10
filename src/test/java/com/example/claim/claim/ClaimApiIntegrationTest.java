@@ -45,7 +45,10 @@ class ClaimApiIntegrationTest {
                 .andExpect(jsonPath("$.code").value("OK"))
                 .andExpect(jsonPath("$.data.claimNo").isNotEmpty())
                 .andExpect(jsonPath("$.data.status").value("SUBMITTED"))
-                .andExpect(jsonPath("$.data.claimAmount").value(12500.50));
+                .andExpect(jsonPath("$.data.claimAmount").value(12500.50))
+                .andExpect(jsonPath("$.data.version").value(0))
+                .andExpect(jsonPath("$.data.createdAt").isNotEmpty())
+                .andExpect(jsonPath("$.data.updatedAt").isNotEmpty());
     }
 
     @Test

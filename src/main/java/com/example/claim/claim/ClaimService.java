@@ -36,7 +36,7 @@ public class ClaimService {
                 request.claimantName(),
                 request.claimAmount()
         );
-        Claim saved = claimRepository.save(claim);
+        Claim saved = claimRepository.saveAndFlush(claim);
         return claimMapper.toResponse(saved);
     }
 

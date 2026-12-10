@@ -12,7 +12,7 @@
 	<artifactId>claim-service</artifactId>
 	<version>0.0.1-SNAPSHOT</version>
 	<name>claim-service</name>
-	<description>inserance claim service</description>
+	<description>insurance claim service</description>
 	<url/>
 	<licenses>
 		<license/>
