@@ -5,8 +5,8 @@
 以「理賠案件」為主線，逐步實作 CRUD、分頁與索引、狀態機、併發派案、稽核、Redis 快取、
 冪等給付、Docker 與 CI。每個階段都附測試與筆記，方便回顧設計決策。
 
-- 目前進度：Week 1（Claim CRUD、分頁、索引、整合測試）
-- 版本：`v0.1.0`
+- 目前進度：Week 2 D9（狀態機、樂觀鎖、派案併發控制）
+- 版本：`v0.1.0`（Week 1 基線）
 
 ## 技術棧
 
@@ -50,6 +50,8 @@ MySQL 8.4（schema 由 Flyway 管理）
 | POST | `/api/v1/claims` | 建立理賠案件 | `201` + `Location` |
 | GET | `/api/v1/claims/{id}` | 查詢單筆 | `200` |
 | GET | `/api/v1/claims?status=&page=&size=` | 分頁查詢 | `200` |
+| PATCH | `/api/v1/claims/{id}/status` | 變更狀態（狀態機） | `200` |
+| POST | `/api/v1/claims/{id}/assign` | 派案（樂觀鎖） | `200` |
 | GET | `/actuator/health` | 健康檢查（DB、Redis） | `200` |
 
 ### 回應格式
@@ -69,6 +71,10 @@ MySQL 8.4（schema 由 Flyway 管理）
 | `INVALID_REQUEST` | 400 | JSON 格式錯誤、參數型別錯誤（例：`status=FOO`） |
 | `CLAIM_NOT_FOUND` | 404 | 查無此 id |
 | `DUPLICATE_CLAIM_NO` | 409 | 違反唯一鍵 |
+| `INVALID_STATUS_TRANSITION` | 409 | 非法狀態轉移（例：`PAID` → `SUBMITTED`） |
+| `CONCURRENT_UPDATE` | 409 | 樂觀鎖衝突，請重讀最新資料後重試 |
+| `CLAIM_ALREADY_ASSIGNED` | 409 | 案件已派案，不可重複指派 |
+| `CLAIM_NOT_ASSIGNABLE` | 409 | 目前狀態不可派案（僅 `SUBMITTED` 可派） |
 | `INTERNAL_ERROR` | 500 | 未預期錯誤（不洩漏 stack trace） |
 
 ### 分頁規則
@@ -92,6 +98,16 @@ curl.exe http://localhost:8080/api/v1/claims/1
 # 分頁 + 狀態篩選
 curl.exe "http://localhost:8080/api/v1/claims?status=SUBMITTED&page=0&size=5"
 
+# 變更狀態（狀態機；非法轉移回 409 INVALID_STATUS_TRANSITION）
+curl.exe -i -X PATCH http://localhost:8080/api/v1/claims/1/status \
+  -H "Content-Type: application/json" \
+  -d '{"status":"UNDER_REVIEW"}'
+
+# 派案（樂觀鎖；重複派案回 409 CLAIM_ALREADY_ASSIGNED）
+curl.exe -i -X POST http://localhost:8080/api/v1/claims/1/assign \
+  -H "Content-Type: application/json" \
+  -d '{"assignee":"adjuster-001"}'
+
 # 錯誤案例：參數型別錯誤 → 400 INVALID_REQUEST
 curl.exe -i "http://localhost:8080/api/v1/claims?status=FOO"
 ```
@@ -108,7 +124,8 @@ curl.exe -i "http://localhost:8080/api/v1/claims?status=FOO"
 
 ```bash
 docker compose up -d          # MySQL 3306、Redis 6379
-./mvnw.cmd spring-boot:run
+./mvnw spring-boot:run        # Git Bash
+# PowerShell: .\mvnw.cmd spring-boot:run
 
 curl.exe http://localhost:8080/actuator/health
 ```
@@ -126,17 +143,23 @@ curl.exe http://localhost:8080/actuator/health
 ## 測試
 
 ```bash
-./mvnw.cmd -B verify          # 全部（16 支）
-./mvnw.cmd -B -Dtest=ClaimServiceTest test
-./mvnw.cmd -B -Dtest=ClaimApiIntegrationTest#search_filtersByStatus test
+./mvnw -B verify              # 全部（35 支）
+./mvnw -B -Dtest=ClaimServiceTest test
+./mvnw -B -Dtest=ClaimApiIntegrationTest#search_filtersByStatus test
 ```
+
+> PowerShell 請把 `./mvnw` 換成 `.\mvnw.cmd`。
 
 - **不需要先 `docker compose up`**：Testcontainers 會自己起 `mysql:8.4` 容器，Flyway 在容器內重建 schema。
 - 只需要 **Docker 在執行**。
 - 測試分層：
   - `ClaimServiceTest`：純單元測試（Mockito，不啟動 Spring，毫秒級）
+  - `ClaimStatusTest`：狀態機轉換表（純單元）
+  - `ClaimAssignmentTest`：派案 domain 規則（純單元）
   - `ClaimApiIntegrationTest`：`@SpringBootTest` + MockMvc + 真 MySQL（HTTP 語意、序列化、交易）
   - `ClaimRepositoryTest`：真 MySQL 的約束驗證（unique key、DECIMAL scale）
+  - `ClaimOptimisticLockTest`：detached 快照的版本衝突（真 MySQL，刻意不加外層交易）
+  - `ClaimAssignConcurrencyTest`：10 threads 併發派案（barrier 卡在讀取後、寫入前）
   - `ClaimServiceApplicationTests`：context 載入 + schema validate
 
 ## 資料庫
@@ -144,6 +167,8 @@ curl.exe http://localhost:8080/actuator/health
 - Schema 由 Flyway 管理，`spring.jpa.hibernate.ddl-auto=validate`
 - `V1__create_claim.sql`：建立 `claim` 表
 - `V2__add_claim_indexes.sql`：`(status, created_at)`、`(created_at)` 索引
+- `V3__add_claim_version.sql`：樂觀鎖 `version` 欄位
+- `V4__add_claim_assignee.sql`：派案 `assignee` 欄位
 - **已套用的 migration 不可修改**；任何變更都要新增 `V{n}__*.sql`
 - 索引設計與 `EXPLAIN` 前後對照：見 [`docs/explain-notes.md`](docs/explain-notes.md)
 
@@ -161,6 +186,7 @@ claim-service/
 ├── docs/
 │   ├── explain-notes.md        # EXPLAIN 前後對照
 │   ├── tech-notes-w1.md        # W1 技術重點
+│   ├── tech-notes-w2.md        # W2 技術重點（D9 派案與鎖）
 │   └── week1-review.md         # W1 回顧
 ├── http/
 │   └── create-claim.json       # UTF-8 測試 payload
@@ -202,14 +228,18 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 | `size` 夾在 1–100 | 防止 `size=1000000` 打爆 DB 與記憶體 |
 | 查詢用 `@Transactional(readOnly = true)` | 關閉 dirty checking、允許唯讀連線路由 |
 | `ddl-auto=validate` + Flyway | schema 變更可追蹤、可重現；`validate` 只防呆（不驗 precision / unique / index） |
+| 派案與狀態機脫鉤 | 派案只設 `assignee`；狀態由狀態機管理，避免兩條路徑都能改狀態 |
+| flush 後才組 DTO | `@Version`、`@PreUpdate` 在 flush 才生效；先 flush 才能回傳 DB 的結果 |
+| 併發測試用 barrier 卡在讀取後 | 只同步「起跑」會 flaky；要讓所有交易都讀到同一版本再寫 |
 
 ## 已知限制與後續
 
-- `status` 尚無狀態機，目前任何人都能直接改（Week 2）
-- 無樂觀鎖，併發更新會 lost update（Week 2）
-- 無稽核紀錄、無派案機制（Week 2）
+- 尚無角色與權限控管（誰能派案、誰能核准）
+- client 尚未帶 `expectedVersion`；樂觀鎖只防同時寫入，不防「根據舊畫面做的決定」
+- 尚無稽核紀錄（Week 2 D10）
+- 換人／取消派案尚未實作（目前重複派案一律 409）
 - `claimNo` 以 UUID 產生，不可排序、無業務語意（Week 3）
-- Redis 已配置但尚未用於快取（Week 2）
+- Redis 已配置但尚未用於快取（Week 2 D11）
 - 無 Dockerfile、無 CI、無 OpenAPI 文件（Week 3–4）
 - `docker-compose.yml` 的密碼為練習用固定值，正式環境需外部化
 - `/actuator/health` 目前 `show-details: always`，正式環境應關閉
@@ -218,4 +248,5 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 
 - [`docs/explain-notes.md`](docs/explain-notes.md)：索引與 `EXPLAIN` 實測
 - [`docs/tech-notes-w1.md`](docs/tech-notes-w1.md)：Week 1 技術重點整理
+- [`docs/tech-notes-w2.md`](docs/tech-notes-w2.md)：Week 2 技術重點（派案競態、樂觀鎖／悲觀鎖／Redis 鎖）
 - [`docs/week1-review.md`](docs/week1-review.md)：Week 1 回顧與技術債
