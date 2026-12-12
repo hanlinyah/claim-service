@@ -1,5 +1,7 @@
 package com.example.claim.claim;
 
+import com.example.claim.audit.ClaimAudit;
+import com.example.claim.audit.ClaimAuditRepository;
 import com.example.claim.claim.dto.ClaimResponse;
 import com.example.claim.claim.dto.CreateClaimRequest;
 import org.springframework.stereotype.Service;
@@ -18,14 +20,18 @@ import org.springframework.data.domain.Sort;
 @Service
 public class ClaimService {
 
-    private final ClaimRepository claimRepository;
+    private final ClaimRepository claimRepository;    
+    private final ClaimAuditRepository claimAuditRepository;
     private final ClaimMapper claimMapper;
     private static final int MAX_PAGE_SIZE = 100;
     private static final String DEFAULT_SORT_PROPERTY = "createdAt";
 
-    public ClaimService(ClaimRepository claimRepository, ClaimMapper claimMapper) {
+    public ClaimService(ClaimRepository claimRepository,
+                        ClaimMapper claimMapper,
+                        ClaimAuditRepository claimAuditRepository) {
         this.claimRepository = claimRepository;
         this.claimMapper = claimMapper;
+        this.claimAuditRepository = claimAuditRepository;
     }
 
     @Transactional
@@ -73,26 +79,38 @@ public class ClaimService {
     }
     
     @Transactional
-    public ClaimResponse changeStatus(Long id, ClaimStatus target) {
+    public ClaimResponse changeStatus(Long id, ClaimStatus target, String actor) {
         Claim claim = claimRepository.findById(id)
                 .orElseThrow(() -> new ClaimNotFoundException(id));
+        
+        ClaimStatus from = claim.getStatus();
 
         claim.changeStatus(target);
         
         claimRepository.flush();   // 讓 version / updated_at 真正寫進 DB，並回填到 entity
+        
+        claimAuditRepository.save(
+                ClaimAudit.statusChanged(id, from, target, normalizeActor(actor)));
 
         return claimMapper.toResponse(claim);
     }
     
     @Transactional
-    public ClaimResponse assign(Long id, String assignee) {
+    public ClaimResponse assign(Long id, String assignee, String actor) {
         Claim claim = claimRepository.findById(id)
                 .orElseThrow(() -> new ClaimNotFoundException(id));
 
         claim.assignTo(assignee);
 
         claimRepository.flush();   // 讓 version 進版並回填，回應才是 DB 的結果
+        
+        claimAuditRepository.save(
+                ClaimAudit.assigned(id, assignee, normalizeActor(actor)));
 
         return claimMapper.toResponse(claim);
+    }
+    
+    private static String normalizeActor(String actor) {
+        return (actor == null || actor.isBlank()) ? "system" : actor;
     }
 }

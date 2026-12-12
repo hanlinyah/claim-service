@@ -1,5 +1,7 @@
 package com.example.claim.claim;
 
+import com.example.claim.audit.ClaimAudit;
+import com.example.claim.audit.ClaimAuditRepository;
 import com.example.claim.claim.dto.ClaimResponse;
 import com.example.claim.claim.dto.CreateClaimRequest;
 import org.junit.jupiter.api.BeforeEach;
@@ -19,12 +21,14 @@ import static org.mockito.Mockito.when;
 class ClaimServiceTest {
 
     private ClaimRepository claimRepository;
+    private ClaimAuditRepository claimAuditRepository;
     private ClaimService claimService;
 
     @BeforeEach
     void setUp() {
         claimRepository = mock(ClaimRepository.class);
-        claimService = new ClaimService(claimRepository, new ClaimMapper());
+        claimAuditRepository = mock(ClaimAuditRepository.class);
+        claimService = new ClaimService(claimRepository, new ClaimMapper(), claimAuditRepository);
     }
 
     @Test
@@ -85,8 +89,21 @@ class ClaimServiceTest {
 
         when(claimRepository.findById(1L)).thenReturn(Optional.of(paid));
 
-        assertThatThrownBy(() -> claimService.changeStatus(1L, ClaimStatus.SUBMITTED))
+        assertThatThrownBy(() -> claimService.changeStatus(1L, ClaimStatus.SUBMITTED, "tester"))
                 .isInstanceOf(InvalidClaimStatusTransitionException.class)
                 .hasMessageContaining("PAID");
+    }
+    @Test
+    void changeStatus_savesAuditWithFromAndTo() {
+        Claim claim = new Claim("CLM-AUDIT-0001", "P1", "王小明", new BigDecimal("100.00"));
+        when(claimRepository.findById(1L)).thenReturn(Optional.of(claim));
+
+        claimService.changeStatus(1L, ClaimStatus.UNDER_REVIEW, "adjuster-007");
+
+        ArgumentCaptor<ClaimAudit> captor = ArgumentCaptor.forClass(ClaimAudit.class);
+        verify(claimAuditRepository).save(captor.capture());
+        assertThat(captor.getValue().getFromStatus()).isEqualTo(ClaimStatus.SUBMITTED);
+        assertThat(captor.getValue().getToStatus()).isEqualTo(ClaimStatus.UNDER_REVIEW);
+        assertThat(captor.getValue().getActor()).isEqualTo("adjuster-007");
     }
 }

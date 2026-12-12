@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -58,16 +59,18 @@ public class ClaimController {
     @PatchMapping("/{id}/status")
     public ApiResponse<ClaimResponse> changeStatus(
             @PathVariable Long id,
+            @RequestHeader(value = "X-Actor", defaultValue = "system") String actor,
             @Valid @RequestBody ChangeClaimStatusRequest request
     ) {
-        return ApiResponse.ok(claimService.changeStatus(id, request.status()));
+        return ApiResponse.ok(claimService.changeStatus(id, request.status(),actor));
     }
     
     @PostMapping("/{id}/assign")
     public ApiResponse<ClaimResponse> assign(
             @PathVariable Long id,
+            @RequestHeader(value = "X-Actor", defaultValue = "system") String actor,
             @Valid @RequestBody AssignClaimRequest request
     ) {
-        return ApiResponse.ok(claimService.assign(id, request.assignee()));
+        return ApiResponse.ok(claimService.assign(id, request.assignee(),actor));
     }
 }
