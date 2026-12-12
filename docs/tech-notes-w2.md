@@ -1,7 +1,7 @@
 # Week 2 技術重點（claim-service）
 
 > 用法：每題先不看筆記、用自己的話講 60–90 秒，再對照「關鍵字」。講不出來的做記號，隔天再講一次。
-> 本檔隨 W2 進度累積：D9 派案競態與鎖、D11 Redis 快取、D13 慢 SQL。
+> 本檔隨 W2 進度累積：D9 派案競態與鎖、D10 稽核與隔離級別、D11 Redis 快取、D13 慢 SQL。
 
 ---
 
@@ -154,7 +154,7 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 
 ---
 
-## 本日實測
+## D9 實測
 
 | 項目 | 結果 |
 |---|---|
@@ -163,3 +163,118 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 | 最終狀態 | `assignee` 為唯一成功者、`version = 1` |
 | 派案 API | `POST /api/v1/claims/{id}/assign`，重複派案 409 `CLAIM_ALREADY_ASSIGNED` |
 | 狀態機 | 派案不改變狀態；仍由 `PATCH /api/v1/claims/{id}/status` 管理 |
+
+---
+
+## D10：稽核、交易邊界與隔離級別
+
+### Q1. 為什麼稽核要和業務寫在同一個交易？
+
+**60 秒版**
+
+- 業務更新與稽核 insert 都在同一個 `@Transactional`：commit 一起成功、rollback 一起消失。
+- 不會出現「狀態改了但沒紀錄」或「狀態沒改、稽核卻說改了」。
+- 用 `REQUIRES_NEW` 會**掛起外層交易**、讓稽核獨立 commit；後續步驟失敗時，反而留下與事實不符的紀錄。
+- 例外：若合規要求「失敗也要留紀錄」，應另建失敗事件／outbox，而不是把成功路徑的稽核切成獨立交易。
+- 本專案：`changeStatus`／`assign` 先改 entity、`flush()`，再 `claimAuditRepository.save(...)`，全部在同一個交易。
+
+**追問**
+
+- `REQUIRED` 與 `REQUIRES_NEW` 差在哪？→ `REQUIRED` 加入現有交易；`REQUIRES_NEW` 掛起外層、開新交易、獨立 commit。
+- 同交易內寫入順序重要嗎？→ 原子性由交易保證；順序影響鎖與可見性，但不影響 all-or-nothing。
+- 稽核表要不要 FK？→ 不一定要。稽核要長期保留，FK 會讓案件刪除受限；用 `claim_id` + index，參照完整性由應用維護。
+- `actor` 從哪來？→ 目前是 `X-Actor` header（預設 `system`），正式系統接 `SecurityContext` 的 principal。
+
+**地雷**
+
+- 把稽核寫在交易外（或 `REQUIRES_NEW`）還說有原子性。
+- 稽核表允許 UPDATE／DELETE；稽核應該是 append-only。
+
+---
+
+### Q2. 怎麼測交易 rollback？
+
+**60 秒版**
+
+- 測試方法**不加** `@Transactional`：測試自己的交易還沒結束，無法觀察「rollback 後的狀態」。
+- 用 `TransactionTemplate` 開交易 → 呼叫 service（`REQUIRED` 加入）→ 故意丟例外 → template 回滾。
+- 斷言三件事：`claim.status` 回到原值、`version` 沒進版、`claim_audit` 0 筆。
+- 這支測試會抓到：service 把稽核改成 `REQUIRES_NEW`、或把稽核寫到交易外。
+- 反向再測 commit：`status` 已變、`version = 1`、稽核 1 筆。
+
+**追問**
+
+- 為什麼不用 mock 讓 audit save 丟例外？→ 可以，但 `TransactionTemplate` + 真 DB 更接近 production，也不用替換 bean（避免 context 分裂）。
+- 例外類型要斷言嗎？→ 至少斷言例外往外丟、後續讀到舊值；比對訊息容易耦合。
+- 為什麼 `flush()` 在稽核之前？→ 讓 `version`／`updatedAt` 先回填，回應才是 DB 的結果；原子性不受影響。
+
+**地雷**
+
+- 在 `@Transactional` 測試裡斷言「rollback 後沒資料」。
+- 只驗證 claim 回滾，沒驗證 audit（或反之）。
+
+---
+
+### Q3. 隔離級別與 MVCC
+
+**60 秒版**
+
+| 級別 | Dirty read | Non-repeatable read | Phantom | InnoDB 行為 |
+|---|---|---|---|---|
+| `READ UNCOMMITTED` | 可能 | 可能 | 可能 | 非鎖定讀，可能讀到未 commit |
+| `READ COMMITTED` | 不會 | 可能 | 可能 | 每條 SELECT 建新 snapshot |
+| `REPEATABLE READ`（預設） | 不會 | 不會 | 一般 SELECT 不會 | 第一次 SELECT 建 snapshot；加鎖讀是 current read |
+| `SERIALIZABLE` | 不會 | 不會 | 不會 | 一般 SELECT 隱式加 shared lock |
+
+- MVCC：undo log + read view；RR 的交易看到的是「第一次讀取時的快照」。
+- **current read**：`SELECT ... FOR UPDATE`、`UPDATE`、`DELETE` 讀最新已 commit 資料，搭配 next-key lock 防範圍插入。
+- 本機實測：RC 第二次 SELECT 由 10 → 20；RR 第二次仍 10，commit 後才 20；RR 的 `COUNT(*)` 仍 1，但 `FOR UPDATE` 看到 2 列。
+
+**追問**
+
+- 為什麼 RR 的一般 SELECT 沒有 phantom？→ 快照讀、不加鎖；不是靠 next-key lock。
+- Phantom 什麼時候會出現？→ 加鎖讀／更新時，或 RC 下的重複查詢。
+- Gap lock 是什麼？→ next-key lock = record lock + gap lock，阻止其他交易在範圍內插入。
+- 隔離級別越高越好嗎？→ 不；鎖與 undo 成本、deadlock 機率都上升。
+
+**地雷**
+
+- 說「RR 完全沒有 phantom」——只對一致讀成立。
+- 把 MVCC 說成「每個交易複製一份資料」。
+
+---
+
+### Q4. Lost update 怎麼發生、怎麼解？
+
+**60 秒版**
+
+- 兩個交易都讀到 10，各自計算 11，先後寫回 11；兩邊都成功，但只加了一次。
+- 解法：
+  1. 原子 SQL：`UPDATE ... SET v = v + 1`（DB 用 current read）
+  2. `SELECT ... FOR UPDATE`（悲觀鎖）
+  3. `@Version`（樂觀鎖，衝突回 409）
+- 選型看衝突率與重試成本；跨服務才考慮 Redis 鎖。
+
+**追問**
+
+- 為什麼 `v = v + 1` 不會 lost update？→ 讀與寫在同一條 SQL，由 DB 在 current read 上計算。
+- 樂觀鎖與悲觀鎖怎麼選？→ 衝突低選樂觀（不 block）；衝突高、交易短選悲觀。
+- 隔離級別能解決嗎？→ 不能取代應用層的 read-modify-write 保護；RR 只保證快照一致。
+
+**地雷**
+
+- 用「先 SELECT 再 UPDATE」處理計數／餘額，卻沒有鎖或版本。
+- 以為提高隔離級別就自動解決 lost update。
+
+---
+
+## D10 實測
+
+| 實驗 | 設定 | 觀察 |
+|---|---|---|
+| Dirty read | `READ UNCOMMITTED` | A 看到 B 未 commit 的 99；B rollback 後回到 10 |
+| Non-repeatable read | `READ COMMITTED` | 同交易第二次 SELECT 由 10 → 20 |
+| 快照 | `REPEATABLE READ` | 第二次仍 10；commit 後才 20 |
+| Phantom | `REPEATABLE READ` | 一般 `COUNT(*)` 仍 1；`FOR UPDATE` 看到 2 列 |
+| Lost update | `READ COMMITTED` | 兩個交易都寫 11，最終 11（少加一次） |
+| 測試 | 全專案 | 42 支全綠；rollback 後 claim 與 audit 皆為 0 筆 |

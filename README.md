@@ -5,7 +5,7 @@
 以「理賠案件」為主線，逐步實作 CRUD、分頁與索引、狀態機、併發派案、稽核、Redis 快取、
 冪等給付、Docker 與 CI。每個階段都附測試與筆記，方便回顧設計決策。
 
-- 目前進度：Week 2 D9（狀態機、樂觀鎖、派案併發控制）
+- 目前進度：Week 2 D10（狀態機、樂觀鎖、派案併發、稽核與 rollback）
 - 版本：`v0.1.0`（Week 1 基線）
 
 ## 技術棧
@@ -54,6 +54,8 @@ MySQL 8.4（schema 由 Flyway 管理）
 | POST | `/api/v1/claims/{id}/assign` | 派案（樂觀鎖） | `200` |
 | GET | `/actuator/health` | 健康檢查（DB、Redis） | `200` |
 
+> `PATCH /status` 與 `POST /assign` 可帶 `X-Actor` header（預設 `system`）；動作會寫入 `claim_audit`，與業務更新同一個交易。
+
 ### 回應格式
 
 ```json
@@ -101,11 +103,13 @@ curl.exe "http://localhost:8080/api/v1/claims?status=SUBMITTED&page=0&size=5"
 # 變更狀態（狀態機；非法轉移回 409 INVALID_STATUS_TRANSITION）
 curl.exe -i -X PATCH http://localhost:8080/api/v1/claims/1/status \
   -H "Content-Type: application/json" \
+  -H "X-Actor: adjuster-007" \
   -d '{"status":"UNDER_REVIEW"}'
 
 # 派案（樂觀鎖；重複派案回 409 CLAIM_ALREADY_ASSIGNED）
 curl.exe -i -X POST http://localhost:8080/api/v1/claims/1/assign \
   -H "Content-Type: application/json" \
+  -H "X-Actor: supervisor-01" \
   -d '{"assignee":"adjuster-001"}'
 
 # 錯誤案例：參數型別錯誤 → 400 INVALID_REQUEST
@@ -143,7 +147,7 @@ curl.exe http://localhost:8080/actuator/health
 ## 測試
 
 ```bash
-./mvnw -B verify              # 全部（35 支）
+./mvnw -B verify              # 全部（42 支）
 ./mvnw -B -Dtest=ClaimServiceTest test
 ./mvnw -B -Dtest=ClaimApiIntegrationTest#search_filtersByStatus test
 ```
@@ -160,6 +164,8 @@ curl.exe http://localhost:8080/actuator/health
   - `ClaimRepositoryTest`：真 MySQL 的約束驗證（unique key、DECIMAL scale）
   - `ClaimOptimisticLockTest`：detached 快照的版本衝突（真 MySQL，刻意不加外層交易）
   - `ClaimAssignConcurrencyTest`：10 threads 併發派案（barrier 卡在讀取後、寫入前）
+  - `ClaimAuditIntegrationTest`：稽核寫入、失敗轉移不留紀錄（MockMvc + 真 MySQL）
+  - `ClaimAuditRollbackTest`：交易 rollback（`TransactionTemplate`，刻意不加測試交易）
   - `ClaimServiceApplicationTests`：context 載入 + schema validate
 
 ## 資料庫
@@ -169,6 +175,7 @@ curl.exe http://localhost:8080/actuator/health
 - `V2__add_claim_indexes.sql`：`(status, created_at)`、`(created_at)` 索引
 - `V3__add_claim_version.sql`：樂觀鎖 `version` 欄位
 - `V4__add_claim_assignee.sql`：派案 `assignee` 欄位
+- `V5__create_claim_audit.sql`：稽核表 `claim_audit`
 - **已套用的 migration 不可修改**；任何變更都要新增 `V{n}__*.sql`
 - 索引設計與 `EXPLAIN` 前後對照：見 [`docs/explain-notes.md`](docs/explain-notes.md)
 
@@ -186,12 +193,13 @@ claim-service/
 ├── docs/
 │   ├── explain-notes.md        # EXPLAIN 前後對照
 │   ├── tech-notes-w1.md        # W1 技術重點
-│   ├── tech-notes-w2.md        # W2 技術重點（D9 派案與鎖）
+│   ├── tech-notes-w2.md        # W2 技術重點（D9 派案與鎖、D10 稽核與隔離）
 │   └── week1-review.md         # W1 回顧
 ├── http/
 │   └── create-claim.json       # UTF-8 測試 payload
 ├── src/main/java/com/example/claim/
 │   ├── claim/                  # Claim 領域（entity、service、controller、mapper、dto）
+│   ├── audit/                  # claim_audit（entity、repository、action）
 │   └── common/                 # ApiResponse、PageResponse、ErrorCode、例外處理
 ├── src/main/resources/
 │   ├── application.yml
@@ -231,12 +239,14 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 | 派案與狀態機脫鉤 | 派案只設 `assignee`；狀態由狀態機管理，避免兩條路徑都能改狀態 |
 | flush 後才組 DTO | `@Version`、`@PreUpdate` 在 flush 才生效；先 flush 才能回傳 DB 的結果 |
 | 併發測試用 barrier 卡在讀取後 | 只同步「起跑」會 flaky；要讓所有交易都讀到同一版本再寫 |
+| 稽核與業務同交易 | 業務失敗不留稽核；避免 `REQUIRES_NEW` 造成紀錄與事實不符 |
+| 稽核表不加 FK | 稽核需長期保留，不應被案件刪除限制；用 `claim_id` + index |
 
 ## 已知限制與後續
 
 - 尚無角色與權限控管（誰能派案、誰能核准）
+- `X-Actor` 尚未接驗證，可任意偽造；稽核尚無查詢 API 與保留政策
 - client 尚未帶 `expectedVersion`；樂觀鎖只防同時寫入，不防「根據舊畫面做的決定」
-- 尚無稽核紀錄（Week 2 D10）
 - 換人／取消派案尚未實作（目前重複派案一律 409）
 - `claimNo` 以 UUID 產生，不可排序、無業務語意（Week 3）
 - Redis 已配置但尚未用於快取（Week 2 D11）
