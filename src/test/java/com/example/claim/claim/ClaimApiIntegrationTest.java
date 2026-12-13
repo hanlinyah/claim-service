@@ -1,18 +1,23 @@
 package com.example.claim.claim;
 
 import com.example.claim.support.MySqlTestcontainers;
+import com.example.claim.support.RedisTestcontainers;
 import com.jayway.jsonpath.JsonPath;
+
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.context.ImportTestcontainers;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -24,12 +29,23 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @SpringBootTest
 @AutoConfigureMockMvc
-@ImportTestcontainers(MySqlTestcontainers.class)
+@ImportTestcontainers({MySqlTestcontainers.class, RedisTestcontainers.class})
 @Transactional
 class ClaimApiIntegrationTest {
 
     @Autowired
     private MockMvc mockMvc;
+
+    @Autowired
+    private StringRedisTemplate redis;
+
+    @BeforeEach
+    void clearClaimCache() {
+        Set<String> keys = redis.keys("claim:v1:*");
+        if (keys != null && !keys.isEmpty()) {
+            redis.delete(keys);
+        }
+    }
 
     private static final String CREATE_BODY = """
             {"policyNo":"P2026001","claimantName":"王小明","claimAmount":12500.50}

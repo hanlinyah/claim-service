@@ -2,6 +2,7 @@ package com.example.claim.claim;
 
 import com.example.claim.claim.dto.ClaimResponse;
 import com.example.claim.claim.dto.CreateClaimRequest;
+import com.example.claim.cache.ClaimCacheService;
 import com.example.claim.claim.dto.AssignClaimRequest;
 import com.example.claim.claim.dto.ChangeClaimStatusRequest;
 import com.example.claim.common.ApiResponse;
@@ -27,9 +28,11 @@ import java.net.URI;
 public class ClaimController {
 
     private final ClaimService claimService;
+    private final ClaimCacheService claimCacheService;
 
-    public ClaimController(ClaimService claimService) {
+    public ClaimController(ClaimService claimService, ClaimCacheService claimCacheService) {
         this.claimService = claimService;
+        this.claimCacheService = claimCacheService;
     }
 
     @PostMapping
@@ -44,7 +47,7 @@ public class ClaimController {
 
     @GetMapping("/{id}")
     public ApiResponse<ClaimResponse> getById(@PathVariable Long id) {
-        return ApiResponse.ok(claimService.getById(id));
+        return ApiResponse.ok(claimCacheService.getById(id));
     }
     
     @GetMapping
