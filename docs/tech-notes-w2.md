@@ -1,7 +1,7 @@
 # Week 2 技術重點（claim-service）
 
 > 用法：每題先不看筆記、用自己的話講 60–90 秒，再對照「關鍵字」。講不出來的做記號，隔天再講一次。
-> 本檔隨 W2 進度累積：D9 派案競態與鎖、D10 稽核與隔離級別、D11 Redis 快取、D13 慢 SQL。
+> 本檔隨 W2 進度累積：D9 派案競態與鎖、D10 稽核與隔離級別、D11 Redis 快取、D12 快取失效、D13 慢 SQL。
 
 ---
 
@@ -434,3 +434,158 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 | 測試容器 | MySQL 8.4 + Redis 7.4；`RedisContainer`（`com.redis:testcontainers-redis:2.2.4`）+ `@ServiceConnection` |
 
 > 已知限制：寫入路徑尚未失效快取（D12）；熱 key 擊穿未處理；列表查詢未快取。
+
+---
+
+## D12：快取失效與一致性
+
+### Q1. 寫入後為什麼是「刪快取」而不是「更新快取」？
+
+**60 秒版**
+
+- cache-aside 的寫入順序：**先更新 DB，commit 後再刪快取**。
+- 不更新快取的原因：兩個併發寫入的「更新快取」順序可能跟 DB commit 順序相反，留下舊值；刪除則讓下一次讀自然回源，沒有排序問題。
+- 為什麼不能「先刪快取再更新 DB」：刪完到 DB 更新完成之間，其他讀請求會 miss、讀到舊 DB 值，再把舊值寫回快取，造成更長的舊資料窗口。
+- 刪除失敗時：交易已 commit，不能回滾；記 warn，靠 TTL（5 分鐘）保底，必要時重試或 outbox／binlog 補償。
+- 刪除不是「保證一致」，只是把不一致窗口縮到最短（通常毫秒級）。
+
+**追問**
+
+- 更新快取會怎樣？→ 兩個寫入交錯時，較晚 commit 的值可能被較早的值覆蓋，除非用版本號做條件寫入。
+- TTL 的角色？→ 最後一道保險；任何失效機制失效時，資料最多舊 TTL 這麼久。
+- 可以接受最終一致嗎？→ 案件查詢多半可以；給付金額、餘額不行，應直接讀 DB 或用更強的機制。
+
+**地雷**
+
+- 先刪快取再更新 DB，還說不會有舊值。
+- 把「刪快取失敗」當成寫入失敗而 rollback 業務交易。
+
+---
+
+### Q2. 什麼時候刪？交易內還是 commit 後？
+
+**60 秒版**
+
+- **commit 後刪**（本專案）：用 `@TransactionalEventListener(phase = AFTER_COMMIT)`。
+- 交易內刪的競態：刪除後、commit 前，另一個讀請求 miss → 讀 DB 看到舊值（新值還沒 commit）→ 把舊值寫回快取；commit 後快取就是舊的。
+- rollback 時：`AFTER_COMMIT` 不會觸發，所以不會白刪；快取與 DB 都維持原值。
+- listener 在 commit 後同步執行（同一執行緒），所以回應送出前已完成刪除。
+- 刪除失敗已無法回滾交易；catch `DataAccessException`、記 warn，靠 TTL。
+
+**追問**
+
+- 用 `@EventListener` 會怎樣？→ 交易還沒 commit 就刪，會出現上面的競態；rollback 時也會白刪。
+- 用 `TransactionSynchronization` 可以嗎？→ 可以，`AFTER_COMMIT` 本質就是它；事件寫法比較乾淨、可測試。
+- listener 裡再開交易可以嗎？→ 可以但不必要；刪 Redis 不需要 DB 交易。
+- 沒有交易時發布事件？→ 預設不執行；需要時加 `fallbackExecution = true`。
+
+**地雷**
+
+- 在 `@Transactional` 方法裡直接 `redis.delete()` 就宣稱一致。
+- 把 `AFTER_COMMIT` 的例外往外丟，讓呼叫端以為業務失敗（其實已 commit）。
+
+---
+
+### Q3. 為什麼用事件，而不是直接在 `ClaimService` 呼叫快取？
+
+**60 秒版**
+
+- `ClaimCacheService` 已經依賴 `ClaimService`（miss 回源）；若 `ClaimService` 再依賴 `ClaimCacheService`，就是循環依賴。
+- 事件讓方向變成單向：domain 只說「案件變了」，快取層自己決定怎麼處理。
+- 事件只帶 `claimId`：不把 entity 或 DTO 放進事件，避免 listener 拿到過期資料、也避免洩漏領域物件。
+- `ClaimService` 的三個寫入點：`changeStatus`、`assign` 發布事件；`create` 不用（新 id 沒有快取）。
+
+**追問**
+
+- 事件遺失怎麼辦？→ 同步的 Spring event 不會「遺失」，但 listener 失敗不影響交易；需要可靠性就改 outbox／訊息佇列。
+- 事件可以非同步嗎？→ `@Async` + `AFTER_COMMIT` 可降低延遲，但要注意執行順序與執行緒池滿。
+- 多個 listener 可以嗎？→ 可以，例如快取失效 + 搜尋索引更新，彼此獨立。
+
+**地雷**
+
+- 為了省事讓 service 互相注入，形成循環依賴。
+- 事件裡放整個 entity，listener 在交易外讀 lazy 關聯爆炸。
+
+---
+
+### Q4. 刪快取就保證一致嗎？殘留的競態窗口
+
+**60 秒版**
+
+- 仍有窗口：讀請求 R 在寫入 W commit 前讀到舊值 → W commit 並刪快取 → R 才把舊值寫回快取。
+- 結果：快取舊到 TTL 為止（最長 5 分鐘）。
+- 緩解：
+  1. 延遲雙刪：commit 後刪一次，延遲約 300–500 ms 再刪一次。
+  2. 值帶版本號：寫回快取前比對版本（`SET` 條件式），舊版本不能覆蓋。
+  3. 縮短 TTL（代價是 miss 變多）。
+  4. 讀取時 single-flight，避免大量併發補同一把 key。
+- 本專案目前只做「commit 後刪一次」，殘留窗口靠 TTL 收斂；延遲雙刪列為後續。
+
+**追問**
+
+- 延遲雙刪的延遲怎麼選？→ 依「最慢的讀請求 + 寫請求」估計；太短沒用、太長增加刪除次數。
+- 雙刪能完全解決嗎？→ 不能保證 100%，只是把窗口縮小；要更強就得版本號或直接讀 DB。
+- 為什麼不鎖住讀取？→ 會把快取變成瓶頸，失去加速意義。
+
+**地雷**
+
+- 說「刪快取後一定一致」。
+- 只用 TTL 卻設很長（例如 24 小時）。
+
+---
+
+### Q5. 刪除失敗、Redis 掛掉怎麼辦？
+
+**60 秒版**
+
+- 刪除失敗：交易已 commit，回應仍應成功；記 warn／metric，靠 TTL 保底。
+- Redis 整台掛掉：讀取降級 DB（D11 已做）；寫入照常，因為失效只是 `DEL`。
+- 想要更強：把「待刪 key」寫進 outbox，背景重試；或用 binlog（Canal／Debezium）訂閱變更後刪快取。
+- 取捨：快取是加速器，不該成為寫入可用性的單點。
+
+**追問**
+
+- 為什麼不用 Redis 交易／Lua 保證刪除？→ 刪除是單一 `DEL`，不需要；重點是時機與失敗處理。
+- 重試會不會刪錯？→ key 只帶 id，重試冪等。
+- 監控什麼？→ eviction 失敗次數、cache hit ratio、DB QPS 變化。
+
+**地雷**
+
+- Redis 掛掉就讓寫入 API 500。
+- 刪除失敗完全沒有 log／metric，線上無法發現。
+
+---
+
+### Q6. 多實例與 local cache 有什麼不同？
+
+**60 秒版**
+
+- 本專案快取在 Redis：多實例共用同一份，任一個實例刪 key，全部實例都看得到。
+- 若加 local cache（Caffeine）：每個實例各有一份，刪 Redis 不會清掉別人的 local cache。
+- local cache 失效：pub/sub 廣播、版本號、或很短的 TTL；通常用「Redis 為 L2、local 為 L1 + 短 TTL」。
+- 多實例下有狀態的東西（local cache、in-memory session）都要額外設計，不能只靠單機同步。
+
+**追問**
+
+- 兩層快取好處？→ L1 擋熱 key、降低 Redis 網路往返；代價是一致性更難。
+- 什麼資料適合 L1？→ 變動少、可容忍秒級舊值（設定檔、代碼表）。
+- 為什麼本專案不加？→ 現階段單實例，先把 Redis 一致性講清楚。
+
+**地雷**
+
+- 多實例只清自己 JVM 的 local cache。
+- 以為 Redis 快取等於 local cache 也一致。
+
+---
+
+## D12 實測
+
+| 項目 | 結果 |
+|---|---|
+| 測試總數 | 51 支全綠（+5） |
+| 狀態變更 | PATCH 成功 → key 被刪 → 下次 GET 回新狀態並重新快取 |
+| 派案 | POST assign → key 被刪 → 下次 GET 看到 `assignee` |
+| 失敗轉移 | 409 → 交易 rollback → 快取保留原值 `SUBMITTED` |
+| 明確 rollback | `TransactionTemplate` 丟例外 → listener 不觸發、key 仍在 |
+| 機制 | `ClaimChangedEvent` + `@TransactionalEventListener(AFTER_COMMIT)` |
+| 殘留風險 | 讀寫競態窗口仍在，靠 TTL 5 分鐘收斂；延遲雙刪未做 |

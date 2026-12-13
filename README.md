@@ -5,7 +5,7 @@
 以「理賠案件」為主線，逐步實作 CRUD、分頁與索引、狀態機、併發派案、稽核、Redis 快取、
 冪等給付、Docker 與 CI。每個階段都附測試與筆記，方便回顧設計決策。
 
-- 目前進度：Week 2 D11（狀態機、樂觀鎖、派案併發、稽核、Redis cache-aside）
+- 目前進度：Week 2 D12（狀態機、樂觀鎖、派案併發、稽核、Redis 快取與失效）
 - 版本：`v0.1.0`（Week 1 基線）
 
 ## 技術棧
@@ -122,7 +122,7 @@ curl.exe -i "http://localhost:8080/api/v1/claims?status=FOO"
 {"policyNo":"P2026001","claimantName":"王小明","claimAmount":12500.50}
 ```
 
-## 快取（Week 2 D11）
+## 快取（Week 2 D11–D12）
 
 `GET /api/v1/claims/{id}` 走 cache-aside：
 
@@ -134,9 +134,10 @@ curl.exe -i "http://localhost:8080/api/v1/claims?status=FOO"
 | 穿透 | 查無資料寫入 `__NULL__`，TTL 30 秒 |
 | 降級 | Redis 例外 → 記 `redis_error` → 直接查 DB |
 | 指標 | `claim.cache.requests{result=hit\|miss\|null_hit\|redis_error}` |
-| 失效 | 尚未實作（D12）：寫入後最長 5 分鐘可能讀到舊值 |
+| 失效 | 寫入 commit 後刪除 `claim:v1:{id}`（`ClaimChangedEvent` + `@TransactionalEventListener(AFTER_COMMIT)`）；刪除失敗靠 TTL 保底 |
 
-- 快取封裝在 `ClaimCacheService`；`ClaimService` 不知道快取存在。
+- 快取封裝在 `ClaimCacheService`；`ClaimService` 不知道快取存在，只發布 `ClaimChangedEvent`。
+- `ClaimCacheEvictionListener` 在交易 commit 後刪 key；rollback 或 409 不會刪。
 - 快取損壞（無法反序列化）會自動刪除並回源。
 - JSON 使用 Boot 4 內建的 Jackson 3（`tools.jackson.*`）。
 
@@ -173,7 +174,7 @@ curl.exe http://localhost:8080/actuator/health
 ## 測試
 
 ```bash
-./mvnw -B verify              # 全部（46 支）
+./mvnw -B verify              # 全部（51 支）
 ./mvnw -B -Dtest=ClaimServiceTest test
 ./mvnw -B -Dtest=ClaimApiIntegrationTest#search_filtersByStatus test
 ```
@@ -193,6 +194,7 @@ curl.exe http://localhost:8080/actuator/health
   - `ClaimAuditIntegrationTest`：稽核寫入、失敗轉移不留紀錄（MockMvc + 真 MySQL）
   - `ClaimAuditRollbackTest`：交易 rollback（`TransactionTemplate`，刻意不加測試交易）
   - `ClaimCacheIntegrationTest`：cache hit／null sentinel／TTL／壞資料（真 MySQL + Redis）
+  - `ClaimCacheInvalidationTest`：寫入後失效、409／rollback 不失效（真 MySQL + Redis）
   - `ClaimServiceApplicationTests`：context 載入 + schema validate
 
 ## 資料庫
@@ -220,7 +222,7 @@ claim-service/
 ├── docs/
 │   ├── explain-notes.md        # EXPLAIN 前後對照
 │   ├── tech-notes-w1.md        # W1 技術重點
-│   ├── tech-notes-w2.md        # W2 技術重點（D9 派案與鎖、D10 稽核與隔離、D11 快取）
+│   ├── tech-notes-w2.md        # W2 技術重點（D9 派案與鎖、D10 稽核與隔離、D11 快取、D12 失效）
 │   └── week1-review.md         # W1 回顧
 ├── http/
 │   └── create-claim.json       # UTF-8 測試 payload
@@ -273,6 +275,9 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 | 快取 null 用 `__NULL__` + 30 秒 TTL | 防穿透，又不會讓新建資料長時間 404 |
 | TTL 加 0–60 秒 jitter | 避免大量 key 同時過期（雪崩） |
 | Redis 例外降級 DB | 快取是加速器，不該讓讀取全掛 |
+| 快取失效用事件解耦 | `ClaimService` 不依賴快取層，避免循環依賴 |
+| 只在 commit 後刪快取 | rollback 不白刪；避免交易內刪除後被併發讀補回舊值 |
+| 刪快取而不是更新快取 | 避免雙寫順序問題；下次讀自然回源 |
 
 ## 已知限制與後續
 
@@ -281,8 +286,10 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 - client 尚未帶 `expectedVersion`；樂觀鎖只防同時寫入，不防「根據舊畫面做的決定」
 - 換人／取消派案尚未實作（目前重複派案一律 409）
 - `claimNo` 以 UUID 產生，不可排序、無業務語意（Week 3）
-- 寫入（`PATCH`／`assign`）尚未主動失效快取；GET 最長 5 分鐘可能讀到舊值（D12）
+- 快取失效仍有讀寫競態窗口（延遲雙刪／版本號未做），最長由 TTL 5 分鐘收斂
+- 快取刪除失敗只記 warn 並靠 TTL，尚無 outbox／binlog 補償
 - 熱門 key 擊穿（single-flight／邏輯過期）尚未處理；列表查詢未快取
+- 尚未加入 local cache（多層快取）與多實例失效情境
 - 無 Dockerfile、無 CI、無 OpenAPI 文件（Week 3–4）
 - `docker-compose.yml` 的密碼為練習用固定值，正式環境需外部化
 - `/actuator/health` 目前 `show-details: always`，正式環境應關閉
@@ -291,5 +298,5 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 
 - [`docs/explain-notes.md`](docs/explain-notes.md)：索引與 `EXPLAIN` 實測
 - [`docs/tech-notes-w1.md`](docs/tech-notes-w1.md)：Week 1 技術重點整理
-- [`docs/tech-notes-w2.md`](docs/tech-notes-w2.md)：Week 2 技術重點（派案競態、樂觀鎖、稽核與隔離、Redis 快取）
+- [`docs/tech-notes-w2.md`](docs/tech-notes-w2.md)：Week 2 技術重點（派案競態、樂觀鎖、稽核與隔離、Redis 快取與失效）
 - [`docs/week1-review.md`](docs/week1-review.md)：Week 1 回顧與技術債
