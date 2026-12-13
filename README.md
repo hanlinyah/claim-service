@@ -5,7 +5,7 @@
 以「理賠案件」為主線，逐步實作 CRUD、分頁與索引、狀態機、併發派案、稽核、Redis 快取、
 冪等給付、Docker 與 CI。每個階段都附測試與筆記，方便回顧設計決策。
 
-- 目前進度：Week 2 D10（狀態機、樂觀鎖、派案併發、稽核與 rollback）
+- 目前進度：Week 2 D11（狀態機、樂觀鎖、派案併發、稽核、Redis cache-aside）
 - 版本：`v0.1.0`（Week 1 基線）
 
 ## 技術棧
@@ -15,7 +15,7 @@
 | 語言 / JDK | Java 21（Temurin 21.0.13.1） |
 | 框架 | Spring Boot 4.2.0、Spring MVC、Spring Data JPA（Hibernate） |
 | 資料庫 | MySQL 8.4（Docker） |
-| 快取 | Redis 7.4（Docker，Week 2 啟用） |
+| 快取 | Redis 7.4（Docker；cache-aside，D11 啟用） |
 | Schema 管理 | Flyway（`ddl-auto=validate`） |
 | 測試 | JUnit 5、AssertJ、Mockito、Testcontainers 2.0.5 |
 | 建置 | Maven 3.9（Wrapper） |
@@ -28,10 +28,10 @@ Client
   │ HTTP / JSON
   ▼
 ClaimController ── 只負責 HTTP 語意（201 + Location、200、錯誤交給 advice）
-  ▼
-ClaimService ───── 交易邊界（@Transactional）、業務規則、組 DTO
-  ├── ClaimRepository ── Spring Data JPA
-  └── ClaimMapper ────── Claim → ClaimResponse
+  ├── GET /{id} ──▶ ClaimCacheService ── cache-aside（Redis；miss 才回源）
+  └── 其餘 ──────▶ ClaimService ──────── 交易邊界（@Transactional）、業務規則、組 DTO
+                        ├── ClaimRepository ── Spring Data JPA
+                        └── ClaimMapper ────── Claim → ClaimResponse
   ▼
 MySQL 8.4（schema 由 Flyway 管理）
 ```
@@ -48,7 +48,7 @@ MySQL 8.4（schema 由 Flyway 管理）
 | Method | Path | 說明 | 成功狀態 |
 |---|---|---|---|
 | POST | `/api/v1/claims` | 建立理賠案件 | `201` + `Location` |
-| GET | `/api/v1/claims/{id}` | 查詢單筆 | `200` |
+| GET | `/api/v1/claims/{id}` | 查詢單筆（cache-aside） | `200` |
 | GET | `/api/v1/claims?status=&page=&size=` | 分頁查詢 | `200` |
 | PATCH | `/api/v1/claims/{id}/status` | 變更狀態（狀態機） | `200` |
 | POST | `/api/v1/claims/{id}/assign` | 派案（樂觀鎖） | `200` |
@@ -122,6 +122,32 @@ curl.exe -i "http://localhost:8080/api/v1/claims?status=FOO"
 {"policyNo":"P2026001","claimantName":"王小明","claimAmount":12500.50}
 ```
 
+## 快取（Week 2 D11）
+
+`GET /api/v1/claims/{id}` 走 cache-aside：
+
+| 項目 | 設計 |
+|---|---|
+| key | `claim:v1:{id}`（`v1` 為 DTO 格式版本） |
+| 值 | `ClaimResponse` 的 JSON（`StringRedisTemplate`） |
+| TTL | 5 分鐘 + 0–60 秒隨機 jitter（避免同時過期） |
+| 穿透 | 查無資料寫入 `__NULL__`，TTL 30 秒 |
+| 降級 | Redis 例外 → 記 `redis_error` → 直接查 DB |
+| 指標 | `claim.cache.requests{result=hit\|miss\|null_hit\|redis_error}` |
+| 失效 | 尚未實作（D12）：寫入後最長 5 分鐘可能讀到舊值 |
+
+- 快取封裝在 `ClaimCacheService`；`ClaimService` 不知道快取存在。
+- 快取損壞（無法反序列化）會自動刪除並回源。
+- JSON 使用 Boot 4 內建的 Jackson 3（`tools.jackson.*`）。
+
+```bash
+# 看 hit／miss 計數
+curl.exe -s http://localhost:8080/actuator/metrics/claim.cache.requests
+
+# 看 key 與 TTL
+docker exec claim-redis redis-cli TTL claim:v1:1
+```
+
 ## 本機啟動
 
 前置：JDK 21、Docker Desktop（Linux containers）。
@@ -147,25 +173,26 @@ curl.exe http://localhost:8080/actuator/health
 ## 測試
 
 ```bash
-./mvnw -B verify              # 全部（42 支）
+./mvnw -B verify              # 全部（46 支）
 ./mvnw -B -Dtest=ClaimServiceTest test
 ./mvnw -B -Dtest=ClaimApiIntegrationTest#search_filtersByStatus test
 ```
 
 > PowerShell 請把 `./mvnw` 換成 `.\mvnw.cmd`。
 
-- **不需要先 `docker compose up`**：Testcontainers 會自己起 `mysql:8.4` 容器，Flyway 在容器內重建 schema。
+- **不需要先 `docker compose up`**：Testcontainers 會自己起 `mysql:8.4` 與 `redis:7.4` 容器，Flyway 在容器內重建 schema。
 - 只需要 **Docker 在執行**。
 - 測試分層：
   - `ClaimServiceTest`：純單元測試（Mockito，不啟動 Spring，毫秒級）
   - `ClaimStatusTest`：狀態機轉換表（純單元）
   - `ClaimAssignmentTest`：派案 domain 規則（純單元）
-  - `ClaimApiIntegrationTest`：`@SpringBootTest` + MockMvc + 真 MySQL（HTTP 語意、序列化、交易）
+  - `ClaimApiIntegrationTest`：`@SpringBootTest` + MockMvc + 真 MySQL + Redis（HTTP 語意、序列化、交易）
   - `ClaimRepositoryTest`：真 MySQL 的約束驗證（unique key、DECIMAL scale）
   - `ClaimOptimisticLockTest`：detached 快照的版本衝突（真 MySQL，刻意不加外層交易）
   - `ClaimAssignConcurrencyTest`：10 threads 併發派案（barrier 卡在讀取後、寫入前）
   - `ClaimAuditIntegrationTest`：稽核寫入、失敗轉移不留紀錄（MockMvc + 真 MySQL）
   - `ClaimAuditRollbackTest`：交易 rollback（`TransactionTemplate`，刻意不加測試交易）
+  - `ClaimCacheIntegrationTest`：cache hit／null sentinel／TTL／壞資料（真 MySQL + Redis）
   - `ClaimServiceApplicationTests`：context 載入 + schema validate
 
 ## 資料庫
@@ -193,19 +220,20 @@ claim-service/
 ├── docs/
 │   ├── explain-notes.md        # EXPLAIN 前後對照
 │   ├── tech-notes-w1.md        # W1 技術重點
-│   ├── tech-notes-w2.md        # W2 技術重點（D9 派案與鎖、D10 稽核與隔離）
+│   ├── tech-notes-w2.md        # W2 技術重點（D9 派案與鎖、D10 稽核與隔離、D11 快取）
 │   └── week1-review.md         # W1 回顧
 ├── http/
 │   └── create-claim.json       # UTF-8 測試 payload
 ├── src/main/java/com/example/claim/
 │   ├── claim/                  # Claim 領域（entity、service、controller、mapper、dto）
+│   ├── cache/                  # cache-aside（ClaimCacheService）
 │   ├── audit/                  # claim_audit（entity、repository、action）
 │   └── common/                 # ApiResponse、PageResponse、ErrorCode、例外處理
 ├── src/main/resources/
 │   ├── application.yml
 │   └── db/migration/           # Flyway
 ├── src/test/java/com/example/claim/
-│   └── support/MySqlTestcontainers.java
+│   └── support/                # MySqlTestcontainers、RedisTestcontainers
 ├── docker-compose.yml
 └── pom.xml
 ```
@@ -241,6 +269,10 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 | 併發測試用 barrier 卡在讀取後 | 只同步「起跑」會 flaky；要讓所有交易都讀到同一版本再寫 |
 | 稽核與業務同交易 | 業務失敗不留稽核；避免 `REQUIRES_NEW` 造成紀錄與事實不符 |
 | 稽核表不加 FK | 稽核需長期保留，不應被案件刪除限制；用 `claim_id` + index |
+| 快取放 `ClaimCacheService` | domain service 不依賴 Redis；讀取加速與業務規則分離 |
+| 快取 null 用 `__NULL__` + 30 秒 TTL | 防穿透，又不會讓新建資料長時間 404 |
+| TTL 加 0–60 秒 jitter | 避免大量 key 同時過期（雪崩） |
+| Redis 例外降級 DB | 快取是加速器，不該讓讀取全掛 |
 
 ## 已知限制與後續
 
@@ -249,7 +281,8 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 - client 尚未帶 `expectedVersion`；樂觀鎖只防同時寫入，不防「根據舊畫面做的決定」
 - 換人／取消派案尚未實作（目前重複派案一律 409）
 - `claimNo` 以 UUID 產生，不可排序、無業務語意（Week 3）
-- Redis 已配置但尚未用於快取（Week 2 D11）
+- 寫入（`PATCH`／`assign`）尚未主動失效快取；GET 最長 5 分鐘可能讀到舊值（D12）
+- 熱門 key 擊穿（single-flight／邏輯過期）尚未處理；列表查詢未快取
 - 無 Dockerfile、無 CI、無 OpenAPI 文件（Week 3–4）
 - `docker-compose.yml` 的密碼為練習用固定值，正式環境需外部化
 - `/actuator/health` 目前 `show-details: always`，正式環境應關閉
@@ -258,5 +291,5 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 
 - [`docs/explain-notes.md`](docs/explain-notes.md)：索引與 `EXPLAIN` 實測
 - [`docs/tech-notes-w1.md`](docs/tech-notes-w1.md)：Week 1 技術重點整理
-- [`docs/tech-notes-w2.md`](docs/tech-notes-w2.md)：Week 2 技術重點（派案競態、樂觀鎖／悲觀鎖／Redis 鎖）
+- [`docs/tech-notes-w2.md`](docs/tech-notes-w2.md)：Week 2 技術重點（派案競態、樂觀鎖、稽核與隔離、Redis 快取）
 - [`docs/week1-review.md`](docs/week1-review.md)：Week 1 回顧與技術債

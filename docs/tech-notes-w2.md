@@ -278,3 +278,159 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 | Phantom | `REPEATABLE READ` | 一般 `COUNT(*)` 仍 1；`FOR UPDATE` 看到 2 列 |
 | Lost update | `READ COMMITTED` | 兩個交易都寫 11，最終 11（少加一次） |
 | 測試 | 全專案 | 42 支全綠；rollback 後 claim 與 audit 皆為 0 筆 |
+
+---
+
+## D11：Redis cache-aside 與快取三兄弟
+
+### Q1. cache-aside 的讀取路徑怎麼設計？
+
+**60 秒版**
+
+- 讀：Redis `GET claim:v1:{id}` → hit 直接回；miss 查 DB → 寫回 Redis（設 TTL）→ 回。
+- key 帶 `v1`：DTO 結構一改就升版，避免舊 JSON 反序列化失敗。
+- 值存 `ClaimResponse` 的 JSON 字串（`StringRedisTemplate`）。
+- TTL = 5 分鐘 + 0–60 秒隨機 jitter；避免大量 key 同時過期。
+- Redis 故障：catch `DataAccessException` → 記 `redis_error` → 直接查 DB。快取是加速器，不是 source of truth。
+- 封裝在 `ClaimCacheService`：Controller 的 GET 走它，`ClaimService` 完全不知道快取存在。
+- 指標：`claim.cache.requests{result=hit|miss|null_hit|redis_error}`。
+
+**追問**
+
+- 為什麼不把快取寫進 `ClaimService.getById`？→ 讀取加速與 domain 邏輯分開；`ClaimService` 也被寫入路徑呼叫，混進去會讓快取語意不清楚。
+- 為什麼用 cache-aside 而不是 write-through？→ 按需載入、實作簡單、快取層故障不影響寫入；代價是第一次一定 miss。
+- 為什麼不用 `@Cacheable`？→ 可以，但 null 快取、TTL jitter、降級、metric 都要自訂；先手寫看清楚每個分支。
+- Jackson 3：Boot 4 用 `tools.jackson.*`，`ObjectMapper`／`JsonMapper` 都在 `tools.jackson.databind`；`JsonProcessingException` 已改成 unchecked 的 `JacksonException`。
+
+**地雷**
+
+- 把快取當資料來源，Redis 掛掉就整個 API 500。
+- key 沒有版本或 namespace，改 DTO 後舊資料反序列化失敗。
+
+---
+
+### Q2. 快取穿透（penetration）怎麼防？
+
+**60 秒版**
+
+- 穿透：查「不存在」的 id，DB 永遠沒有、快取永遠 miss，每次都打 DB；惡意輪詢會直接打爆 DB。
+- 本專案：DB 回 `ClaimNotFoundException` 時，寫入 `__NULL__` sentinel，TTL 30 秒；下次同 id 直接回 404。
+- sentinel 要短 TTL：真的建立資料時，最多 30 秒後就能查到。
+- 其他做法：Bloom filter（先擋不存在 id）、介面層 rate limit／WAF、參數格式驗證。
+- sentinel 只防「同一個 id 重複查」；攻擊者每次換新 id 仍會 miss，所以還需要 rate limit。
+
+**追問**
+
+- 為什麼不存空物件？→ 空物件會讓「不存在」與「存在但空」難分辨；sentinel 語意明確。
+- 為什麼不用 `SETNX`？→ 這裡是讀取路徑，直接 `SET ... EX` 即可。
+- 快取 null 會不會造成不一致？→ 30 秒內若真的新建同 id（id 由 DB 產生，機率低），可接受。
+
+**地雷**
+
+- 快取 null 但 TTL 設 5 分鐘，新建資料後長時間 404。
+- 只靠 sentinel，沒有 rate limit，仍被大量不同 id 打穿。
+
+---
+
+### Q3. 快取雪崩（avalanche）怎麼防？
+
+**60 秒版**
+
+- 雪崩：大量 key 在同一時間過期（或 Redis 重啟），所有請求同時回 DB。
+- 本專案：TTL 加 0–60 秒 jitter，把過期時間打散。
+- 其他做法：多層快取（local + Redis）、Redis 叢集／哨兵、DB 限流與斷路器、快取預熱。
+- jitter 只解決「同時過期」，不解決「Redis 整個掛掉」；後者要靠降級與容量規劃。
+
+**追問**
+
+- jitter 放前端還是後端？→ 寫入快取時就決定 TTL（後端），不要讓 client 決定。
+- TTL 越長越好嗎？→ 越長越省 DB，但越不新鮮；要跟一致性需求一起看。
+
+**地雷**
+
+- 所有 key 都用固定 5 分鐘 TTL，整批同時過期。
+- 以為 jitter 可以取代降級機制。
+
+---
+
+### Q4. 快取擊穿（breakdown）是什麼？
+
+**60 秒版**
+
+- 擊穿：**單一熱門 key** 過期瞬間，大量併發請求同時 miss，全部回 DB。
+- 解法：single-flight／mutex（只有一個請求回 DB，其他等結果）、邏輯過期（value 內放到期時間，背景非同步更新）、熱 key 不設 TTL。
+- 與雪崩差別：雪崩是「很多 key 同時過期」，擊穿是「一個熱 key 過期」。
+- 本專案 D11 尚未處理；目前靠 TTL 5 分鐘 + DB 可承受。
+
+**追問**
+
+- 為什麼不能用 `synchronized`？→ 多實例無效；要用 Redis `SET NX` 或分散式鎖。
+- 邏輯過期會不會讀到舊值？→ 會，但換來不阻塞；適合可容忍短暫舊值的資料。
+
+**地雷**
+
+- 把擊穿與雪崩混為一談。
+- 用 JVM 鎖處理跨實例的熱 key。
+
+---
+
+### Q5. 快取與 DB 的一致性怎麼談？
+
+**60 秒版**
+
+- cache-aside 的寫入順序：**先更新 DB、再刪快取**（不是更新快取）。
+- 先刪快取再更新 DB：刪完到更新完成之間，其他請求會把舊值載回快取，留下長時間舊資料。
+- 刪快取失敗：可重試、延遲雙刪（更新後延遲幾百 ms 再刪一次）、或用 outbox／binlog 補償。
+- 本專案 D11 還沒做失效：`PATCH`／`assign` 後 GET 最長 5 分鐘可能讀到舊值，這是已知限制，D12 補。
+- 讀寫競態：更新 DB → 刪快取 → 另一個讀請求在「刪除前」讀到舊 DB 並在「刪除後」寫回快取，仍可能短暫舊值；延遲雙刪可降低窗口。
+
+**追問**
+
+- 為什麼是刪快取而不是更新快取？→ 更新快取要處理併發寫入順序，刪除讓下次讀自然回源。
+- 可以接受最終一致嗎？→ 看業務；案件查詢通常可接受秒級～分鐘級舊值，但給付金額不行。
+- 多實例有差嗎？→ 刪的是 Redis 共享 key，多實例一致；若是 local cache 就要另外處理。
+
+**地雷**
+
+- 「先刪快取再寫 DB」還說保證一致。
+- 寫入後只在單一實例清 local cache。
+
+---
+
+### Q6. 怎麼測試快取？
+
+**60 秒版**
+
+- Testcontainers 同時起 MySQL 與 Redis；`@ServiceConnection` 自動注入連線資訊，不用手寫 `@DynamicPropertySource`。
+- 測 hit／miss 用 Micrometer counter 的**差值**，不要斷言絕對值（同 context 的測試會累加）。
+- 測 TTL：`getExpire` 落在 295–361 秒（300 + jitter）。
+- 測穿透：第二次查不存在 id 要走 `null_hit`，且 Redis 值是 `__NULL__`、TTL ≤ 30 秒。
+- 測壞資料：手動塞 `{broken-json`，驗證被刪除並回源重寫。
+- **陷阱**：`@Transactional` 測試只回滾 MySQL，不會回滾 Redis；測試前要清 `claim:v1:*`，否則測試順序會影響結果。
+
+**追問**
+
+- 為什麼 counter 用差值？→ `MeterRegistry` 是 context 級別，測試之間會共用。
+- 為什麼不 mock Redis？→ 快取行為（TTL、sentinel、序列化）就是重點，mock 掉就測不到。
+- `@ServiceConnection` 對 `GenericContainer` 有效嗎？→ 有效，Boot 用 image repository（`redis`）比對；用 `com.redis:testcontainers-redis` 的 `RedisContainer` 則是型別比對。
+
+**地雷**
+
+- 只測「有寫入 Redis」，沒測 TTL、sentinel、壞資料。
+- 在 `@Transactional` 測試裡假設 Redis 會跟著回滾。
+
+---
+
+## D11 實測
+
+| 項目 | 結果 |
+|---|---|
+| 測試總數 | 46 支全綠 |
+| hit／miss | 第二次 GET：miss +1、hit +1 |
+| 穿透 | 不存在 id 第二次回 404；`__NULL__`、TTL ≤ 30 秒 |
+| TTL | 295–361 秒（300 + 0–60 jitter） |
+| 壞資料 | 塞 `{broken-json` → 自動刪除並回源，重新寫入含 `claimNo` |
+| Redis 故障 | 設計為記 `redis_error` 並 fallback DB（未做 Chaos 測試） |
+| 測試容器 | MySQL 8.4 + Redis 7.4；`RedisContainer`（`com.redis:testcontainers-redis:2.2.4`）+ `@ServiceConnection` |
+
+> 已知限制：寫入路徑尚未失效快取（D12）；熱 key 擊穿未處理；列表查詢未快取。
