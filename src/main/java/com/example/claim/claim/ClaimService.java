@@ -12,6 +12,8 @@ import java.time.format.DateTimeFormatter;
 import java.util.UUID;
 
 import com.example.claim.common.PageResponse;
+
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -25,14 +27,17 @@ public class ClaimService {
     private final ClaimMapper claimMapper;
     private static final int MAX_PAGE_SIZE = 100;
     private static final String DEFAULT_SORT_PROPERTY = "createdAt";
+    private final ApplicationEventPublisher eventPublisher;
 
     public ClaimService(ClaimRepository claimRepository,
-                        ClaimMapper claimMapper,
-                        ClaimAuditRepository claimAuditRepository) {
-        this.claimRepository = claimRepository;
-        this.claimMapper = claimMapper;
-        this.claimAuditRepository = claimAuditRepository;
-    }
+	            ClaimMapper claimMapper,
+	            ClaimAuditRepository claimAuditRepository,
+	            ApplicationEventPublisher eventPublisher) {
+		this.claimRepository = claimRepository;
+		this.claimMapper = claimMapper;
+		this.claimAuditRepository = claimAuditRepository;
+		this.eventPublisher = eventPublisher;
+	}
 
     @Transactional
     public ClaimResponse create(CreateClaimRequest request) {
@@ -91,6 +96,8 @@ public class ClaimService {
         
         claimAuditRepository.save(
                 ClaimAudit.statusChanged(id, from, target, normalizeActor(actor)));
+        
+        eventPublisher.publishEvent(new ClaimChangedEvent(id));
 
         return claimMapper.toResponse(claim);
     }
@@ -106,6 +113,8 @@ public class ClaimService {
         
         claimAuditRepository.save(
                 ClaimAudit.assigned(id, assignee, normalizeActor(actor)));
+        
+        eventPublisher.publishEvent(new ClaimChangedEvent(id));
 
         return claimMapper.toResponse(claim);
     }

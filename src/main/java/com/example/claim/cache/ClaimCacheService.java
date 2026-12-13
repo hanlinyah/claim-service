@@ -91,6 +91,7 @@ public class ClaimCacheService {
         } catch (JacksonException ex) {
             log.warn("corrupt cache entry; evict: claimId={}", id);
             deleteQuietly(key, id);
+            
             return null;
         }
     }
@@ -127,5 +128,10 @@ public class ClaimCacheService {
     private void countCache(String result, Long id) {
         meterRegistry.counter("claim.cache.requests", "result", result).increment();
         log.debug("claim cache {}: claimId={}", result, id);
+    }
+    
+    public void evict(Long id) {
+        deleteQuietly(KEY_PREFIX + id, id);
+        log.debug("claim cache evicted: claimId={}", id);
     }
 }

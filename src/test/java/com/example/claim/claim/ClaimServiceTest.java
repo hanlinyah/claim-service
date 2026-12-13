@@ -7,6 +7,7 @@ import com.example.claim.claim.dto.CreateClaimRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.context.ApplicationEventPublisher;
 
 import java.math.BigDecimal;
 import java.util.Optional;
@@ -23,12 +24,15 @@ class ClaimServiceTest {
     private ClaimRepository claimRepository;
     private ClaimAuditRepository claimAuditRepository;
     private ClaimService claimService;
+    private ApplicationEventPublisher eventPublisher;
 
     @BeforeEach
     void setUp() {
         claimRepository = mock(ClaimRepository.class);
         claimAuditRepository = mock(ClaimAuditRepository.class);
-        claimService = new ClaimService(claimRepository, new ClaimMapper(), claimAuditRepository);
+        eventPublisher = mock(ApplicationEventPublisher.class);
+        claimService = new ClaimService(
+                claimRepository, new ClaimMapper(), claimAuditRepository, eventPublisher);
     }
 
     @Test
@@ -105,5 +109,14 @@ class ClaimServiceTest {
         assertThat(captor.getValue().getFromStatus()).isEqualTo(ClaimStatus.SUBMITTED);
         assertThat(captor.getValue().getToStatus()).isEqualTo(ClaimStatus.UNDER_REVIEW);
         assertThat(captor.getValue().getActor()).isEqualTo("adjuster-007");
+    }
+    @Test
+    void changeStatus_publishesClaimChangedEvent() {
+        Claim claim = new Claim("CLM-EVT-0001", "P1", "王小明", new BigDecimal("100.00"));
+        when(claimRepository.findById(1L)).thenReturn(Optional.of(claim));
+
+        claimService.changeStatus(1L, ClaimStatus.UNDER_REVIEW, "tester");
+
+        verify(eventPublisher).publishEvent(new ClaimChangedEvent(1L));
     }
 }
