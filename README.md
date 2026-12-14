@@ -5,8 +5,8 @@
 以「理賠案件」為主線，逐步實作 CRUD、分頁與索引、狀態機、併發派案、稽核、Redis 快取、
 冪等給付、Docker 與 CI。每個階段都附測試與筆記，方便回顧設計決策。
 
-- 目前進度：Week 2 D12（狀態機、樂觀鎖、派案併發、稽核、Redis 快取與失效）
-- 版本：`v0.1.0`（Week 1 基線）
+- 目前進度：Week 2 完成（狀態機、樂觀鎖、派案併發、稽核、Redis 快取與失效、慢 SQL）
+- 版本：`v0.2.0`（Week 2 基線）
 
 ## 技術棧
 
@@ -208,6 +208,19 @@ curl.exe http://localhost:8080/actuator/health
 - **已套用的 migration 不可修改**；任何變更都要新增 `V{n}__*.sql`
 - 索引設計與 `EXPLAIN` 前後對照：見 [`docs/explain-notes.md`](docs/explain-notes.md)
 
+### 查詢效能實測（Week 2 D13）
+
+| 情境 | 寫法 | 讀取列數 | 時間 |
+|---|---|---|---|
+| 深分頁 | `ORDER BY ... LIMIT 20 OFFSET 9900` | 9,920 + 排序 | 7.3 ms |
+| 同上 + `FORCE INDEX` | 走 `created_at` 索引但需回表 | 9,920 | 31.6 ms（更慢） |
+| keyset 分頁 | `created_at < ? OR (= ? AND id < ?)` | 20 | 0.13 ms |
+| 函式包住欄位 | `WHERE DATE(created_at) = ?` | 10,000 | 6.55 ms |
+| 範圍條件 | `WHERE created_at >= ? AND created_at < ?` | 0 | 0.01 ms |
+
+- 列表 API 目前仍是 offset 分頁；keyset 只在實驗中驗證（見已知限制）。
+- 沒有為假想查詢建索引：`policy_no` 的索引量完（3.84ms → 0.07ms）即刪除。
+
 本機重置資料庫：
 
 ```bash
@@ -223,7 +236,8 @@ claim-service/
 │   ├── explain-notes.md        # EXPLAIN 前後對照
 │   ├── tech-notes-w1.md        # W1 技術重點
 │   ├── tech-notes-w2.md        # W2 技術重點（D9 派案與鎖、D10 稽核與隔離、D11 快取、D12 失效）
-│   └── week1-review.md         # W1 回顧
+│   ├── week1-review.md         # W1 回顧
+│   └── week2-review.md         # W2 回顧、10 題自測、demo 講法
 ├── http/
 │   └── create-claim.json       # UTF-8 測試 payload
 ├── src/main/java/com/example/claim/
@@ -278,6 +292,9 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 | 快取失效用事件解耦 | `ClaimService` 不依賴快取層，避免循環依賴 |
 | 只在 commit 後刪快取 | rollback 不白刪；避免交易內刪除後被併發讀補回舊值 |
 | 刪快取而不是更新快取 | 避免雙寫順序問題；下次讀自然回源 |
+| 狀態轉移集中在一張表 | 規則可窮舉測試；新增狀態只改一處；非法轉移回 409 |
+| 不為假想查詢建索引 | 每個索引都是寫入與空間成本；先有查詢路徑再建（`policy_no` 測完即刪） |
+| 慢 SQL 以 `EXPLAIN ANALYZE` 實測為準 | 估計值可能與實際差一個量級；有索引也不一定比較快（回表成本） |
 
 ## 已知限制與後續
 
@@ -301,3 +318,4 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 - [`docs/tech-notes-w1.md`](docs/tech-notes-w1.md)：Week 1 技術重點整理
 - [`docs/tech-notes-w2.md`](docs/tech-notes-w2.md)：Week 2 技術重點（派案競態、樂觀鎖、稽核與隔離、Redis 快取與失效）
 - [`docs/week1-review.md`](docs/week1-review.md)：Week 1 回顧與技術債
+- [`docs/week2-review.md`](docs/week2-review.md)：Week 2 回顧、10 題自測 Q&A、3 分鐘 demo 講法
