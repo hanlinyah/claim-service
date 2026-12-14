@@ -240,3 +240,202 @@ LIMIT 20;
 > （`Backward index scan`），不需要降序索引。
 >
 > 我也用 `key_len` 確認查詢實際只用到索引的第一欄，並用 `EXPLAIN ANALYZE` 對照估計值與實際執行時間。」
+
+---
+
+## 8. D13：慢 SQL 排查（10,000 筆）
+
+> 這一節的資料集是另外重建的 10,000 筆（`claim_no` 以 `D13` 開頭），
+> 與前面 W1 的 5 萬筆分開記錄；結論相同，但數字以本節為準。
+
+### 8.1 實驗 A：深分頁 offset
+
+```sql
+EXPLAIN ANALYZE
+SELECT id, claim_no, status, created_at
+FROM claim
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 9900;
+```
+
+| 指標 | 值 |
+|---|---|
+| 計畫 | `Table scan` → `Sort` → `Limit/Offset` |
+| 實際讀取 | 10,000 列（排序輸入 9,920 列） |
+| 實際時間 | 約 7.0–7.3 ms |
+
+**為什麼不用 `idx_claim_created_at`？**
+
+用 `FORCE INDEX` 強迫走索引：
+
+```sql
+EXPLAIN ANALYZE
+SELECT id, claim_no, status, created_at
+FROM claim FORCE INDEX (idx_claim_created_at)
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 9900;
+```
+
+| 指標 | 值 |
+|---|---|
+| 計畫 | `Index scan (reverse)`，掃 9,920 筆索引 |
+| 實際時間 | **31.6 ms（比全表掃描更慢）** |
+
+原因：`created_at` 索引只有 `(created_at, id)`，查詢要 `claim_no`、`status`，每一筆都要**回表**。
+9,920 次隨機回表比「順序掃 10,000 列 + 排序」還貴，所以優化器選全表掃描是合理的。
+
+> 重點：**「有索引」不等於「比較快」**。要看回表次數與 offset 大小。
+
+### 8.2 實驗 A-2：keyset（cursor）分頁
+
+先取第 496 頁最後一筆（`OFFSET 9919` = 跳過 9,919 列）：
+
+```sql
+SELECT created_at, id
+FROM claim
+ORDER BY created_at DESC, id DESC
+LIMIT 1 OFFSET 9919;
+```
+
+```text
+created_at = 2026-12-15 03:20:04.067685
+id         = 9920
+```
+
+用這組值改寫：
+
+```sql
+EXPLAIN ANALYZE
+SELECT id, claim_no, status, created_at
+FROM claim
+WHERE created_at < '2026-12-15 03:20:04.067685'
+   OR (created_at = '2026-12-15 03:20:04.067685' AND id < 9920)
+ORDER BY created_at DESC, id DESC
+LIMIT 20;
+```
+
+```text
+-> Limit: 20 row(s)  (cost=37 rows=20) (actual time=0.0945..0.128 rows=20 loops=1)
+    -> Index range scan on claim using idx_claim_created_at (reverse),
+       with index condition: (created_at < '2026-12-15 03:20:04.067685'
+         or (created_at = '2026-12-15 03:20:04.067685' and id < 9920))
+       (cost=37 rows=81) (actual time=0.0637..0.0961 rows=20 loops=1)
+```
+
+| 指標 | 值 |
+|---|---|
+| 計畫 | `Index range scan (reverse)` + index condition |
+| 實際讀取 | **20 列** |
+| 實際時間 | **0.128 ms**（索引掃描 0.0637–0.0961 ms） |
+| 優化器估計 | `rows=81`（80 筆更舊 + cursor 本身） |
+
+7.3 ms → 0.13 ms，**約 57 倍**；而且 offset 越大差距越大。
+
+**踩到的坑**：第一次用的 cursor 是 `created_at = 03:02:04`，但 `MIN(created_at)` 是 `03:18:44`，
+cursor 比整張表最舊的資料還舊，「比它更舊」自然是 0 列。
+`id` 也要一起對：`LIMIT 1 OFFSET 9919` 回的是 `03:20:04.067685 / id=9920`。
+cursor 不要自己推算時間，一定要從**同一份排序、同一頁邊界**的那一列整組取得。
+
+### 8.3 實驗 B：non-sargable（函式包住欄位）
+
+第一次用「今天」測試時，兩個計畫都掃 10,000 列，因為 10k 筆全部都是今天，範圍等於全部。
+改成「昨天」才能看出差異：
+
+```sql
+-- 慢：欄位被函式包住
+EXPLAIN ANALYZE
+SELECT COUNT(*) FROM claim
+WHERE DATE(created_at) = CURDATE() - INTERVAL 1 DAY;
+```
+
+```text
+-> Covering index scan on claim using idx_claim_created_at
+   (actual time=0.0614..5.45 rows=10000)
+```
+
+```sql
+-- 快：欄位保持原樣，對常數做運算
+EXPLAIN ANALYZE
+SELECT COUNT(*) FROM claim
+WHERE created_at >= CURDATE() - INTERVAL 1 DAY
+  AND created_at <  CURDATE();
+```
+
+```text
+-> Covering index range scan on claim using idx_claim_created_at
+   over ('2026-12-14 00:00:00' <= created_at < '2026-12-15 00:00:00')
+   (actual time=0.0088..0.0088 rows=0)
+```
+
+| 寫法 | 讀取列數 | 時間 |
+|---|---|---|
+| `DATE(created_at) = ...` | 10,000 | 6.55 ms |
+| `created_at >= ... AND < ...` | 0 | 0.0107 ms |
+
+> 隱式轉型（`VARCHAR` 欄位比數字）也會造成同樣的索引失效。
+
+### 8.4 實驗 C：缺索引的等值查詢
+
+```sql
+EXPLAIN ANALYZE
+SELECT id, claim_no, policy_no
+FROM claim
+WHERE policy_no = 'POL00000007';
+```
+
+```text
+-> Filter: (claim.policy_no = 'POL00000007')  (actual time=0.103..3.84 rows=20)
+    -> Table scan on claim  (actual time=0.0983..2.56 rows=10000)
+```
+
+| 狀態 | 計畫 | 讀取列數 | 時間 |
+|---|---|---|---|
+| 無索引 | `Table scan` + `Filter` | 10,000 | 3.84 ms |
+| 加 `idx_demo_policy_no` | `Index lookup` | 20 | 0.07 ms |
+
+約 **55 倍**。但這個索引量完就刪了：目前沒有「依保單號搜尋」的查詢路徑，
+不該為假想需求付出寫入與空間成本。若 W3 真的加這個 API，再用 `V6__*.sql` 正式建立。
+
+### 8.5 補充：有複合索引的查詢
+
+```sql
+EXPLAIN ANALYZE
+SELECT id, claim_no, status, created_at
+FROM claim
+WHERE status = 'SUBMITTED'
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 1900;
+```
+
+```text
+-> Limit/Offset: 20/1900 row(s)  (actual time=0.692..8.04 rows=1920)
+    -> Index lookup on claim using idx_claim_status_created_at (status='SUBMITTED') (reverse)
+```
+
+- 沒有 filesort：`(status, created_at)` 的順序剛好符合 `status 等值 + created_at DESC`。
+- 但 offset 1900 仍要讀 1,920 列 → 深分頁問題一樣存在。
+- `id DESC` 沒有破壞索引順序，因為 InnoDB 二級索引隱含主鍵（等於 `status, created_at, id`）。
+
+### 8.6 慢 SQL 排查清單
+
+1. `EXPLAIN ANALYZE`，不要只看 `EXPLAIN` 的估計。
+2. 比對 **actual rows（讀了多少）** 與 **回傳列數**；差距大就是沒篩乾淨。
+3. `type=ALL`、`Using filesort`、`Using temporary` 是第一個警訊。
+4. `filtered` 很低 → 選擇性差，或條件 non-sargable。
+5. 欄位被函式／隱式轉型包住 → 索引失效。
+6. 深分頁 `OFFSET` → 成本 O(offset)，改用 keyset。
+7. 有索引仍慢 → 看回表次數；覆蓋索引或改寫查詢可能比加索引有效。
+8. 改完用同一份資料、同一組參數重測，記錄 before／after。
+
+### 8.7 D13 實測總表
+
+| 實驗 | 寫法 | 讀取列數 | 時間 | 結論 |
+|---|---|---|---|---|
+| A offset | `LIMIT 20 OFFSET 9900` | 9,920（+sort） | 7.3 ms | 成本 O(offset) |
+| A force index | 同上 + `FORCE INDEX` | 9,920（回表） | 31.6 ms | 索引不一定快 |
+| A keyset | `created_at < ? OR (= ? AND id < ?)` | 20 | 0.13 ms | 深分頁解法（約 57 倍） |
+| B 函式 | `DATE(created_at) = 昨天` | 10,000 | 6.55 ms | non-sargable |
+| B 範圍 | `created_at >= 昨天 AND < 今天` | 0 | 0.01 ms | sargable |
+| C 無索引 | `policy_no = ?` | 10,000 | 3.84 ms | 全表掃描 |
+| C 有索引 | 同上 + index | 20 | 0.07 ms | 約 55 倍 |
+| D 複合索引 | `status = ? ORDER BY ... OFFSET 1900` | 1,920 | 8.32 ms | 無 filesort，但 offset 仍貴 |

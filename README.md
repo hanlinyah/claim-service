@@ -290,13 +290,14 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 - 快取刪除失敗只記 warn 並靠 TTL，尚無 outbox／binlog 補償
 - 熱門 key 擊穿（single-flight／邏輯過期）尚未處理；列表查詢未快取
 - 尚未加入 local cache（多層快取）與多實例失效情境
+- 列表查詢使用 offset 分頁，深頁面成本 O(offset)；keyset／cursor 分頁未實作（W3）
 - 無 Dockerfile、無 CI、無 OpenAPI 文件（Week 3–4）
 - `docker-compose.yml` 的密碼為練習用固定值，正式環境需外部化
 - `/actuator/health` 目前 `show-details: always`，正式環境應關閉
 
 ## 相關文件
 
-- [`docs/explain-notes.md`](docs/explain-notes.md)：索引與 `EXPLAIN` 實測
+- [`docs/explain-notes.md`](docs/explain-notes.md)：索引、慢 SQL 與 `EXPLAIN` 實測
 - [`docs/tech-notes-w1.md`](docs/tech-notes-w1.md)：Week 1 技術重點整理
 - [`docs/tech-notes-w2.md`](docs/tech-notes-w2.md)：Week 2 技術重點（派案競態、樂觀鎖、稽核與隔離、Redis 快取與失效）
 - [`docs/week1-review.md`](docs/week1-review.md)：Week 1 回顧與技術債
