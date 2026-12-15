@@ -1,15 +1,274 @@
-# Week 2 技術重點（claim-service）
+# 技術問答筆記（claim-service）
 
-> 用法：每題先不看筆記、用自己的話講 60–90 秒，再對照「關鍵字」。講不出來的做記號，隔天再講一次。
-> 本檔隨 W2 進度累積：D9 派案競態與鎖、D10 稽核與隔離級別、D11 Redis 快取、D12 快取失效、D13 慢 SQL。
+> 以問答整理本專案的設計取捨、原理與實測數據，適合通勤或零碎時間閱讀。
+> 每題先自己想一遍，再對照「重點」、「延伸討論」與「常見誤解」。
+> 對應版本：`v0.2.0`（Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-15。
 
 ---
 
-## D9：派案競態與鎖
+## 一、Java 與 Spring 基礎
 
-### Q1. 為什麼派案不直接改狀態？
 
-**60 秒版**
+### Q1. Java 8 到 21，你實際用過哪些新特性？
+
+**重點**
+
+- `record`：不可變資料載體，自動產生 `equals/hashCode/toString`；本專案用它做 `ApiResponse`、`CreateClaimRequest`、`ClaimResponse`、`PageResponse`
+- `var`：**只能用在區域變數**，編譯期推斷型別，不影響執行期
+- `sealed interface` + `permits`：限制實作類型，適合「有限的狀態／結果種類」
+- pattern matching（`instanceof` 與 `switch`）：少寫轉型與 `if` 鏈
+- text block `"""`：JSON、SQL 多行字串；測試裡的 request body 就是這樣寫的
+- `Optional`、`Stream`：Java 8 就有，重點是不要拿 `Optional` 當欄位型別
+- virtual threads（Java 21 正式）：用**阻塞式寫法**就能有高吞吐；**不要池化**，也不要用在 CPU-bound
+
+**延伸討論**
+
+- record 可以繼承嗎？→ 不行，隱含 `final`，但可以實作 interface
+- record 適合當 JPA entity 嗎？→ 不適合：需要 no-arg constructor、可變狀態、代理
+- virtual thread 會不會讓 synchronized 出事？→ 會 pin 住 carrier thread（Java 21 的已知限制），IO 阻塞建議用 `ReentrantLock`
+
+**常見誤解**
+
+- 說「virtual thread 一定比平台執行緒快」
+- 說「var 是動態型別」（它是靜態強型別，只是省略宣告）
+
+---
+
+### Q2. HashMap 的實作原理？為什麼容量是 2 的次方？
+
+**重點**
+
+- 結構：`Node[] table` + 鏈結串列；單一 bucket 超過 **8** 個且容量 ≥ **64** 時轉紅黑樹
+- 定位：`hash = h ^ (h >>> 16)`（高位參與運算）、`index = (n - 1) & hash`
+- 容量 2 的次方：讓 `(n-1) & hash` 等價於取餘數，且位元運算快
+- 負載因子 0.75：空間與碰撞的折衷；超過就 `resize` 成兩倍，重新分配
+- Java 8 之後尾插法（避免舊版頭插法在併發下成環）
+
+**延伸討論**
+
+- `equals` 回 true 時 `hashCode` 一定要相同嗎？→ 是，合約；反之不要求
+- 為什麼用可變物件當 key 很危險？→ `hashCode` 變了，就找不到原本的 bucket
+- HashMap 執行緒安全嗎？→ 不安全；併發用 `ConcurrentHashMap`（分段 CAS + synchronized 單 bucket）
+
+**常見誤解**
+
+- 說「HashMap 執行緒安全」
+- 說「鏈結長度到 8 就一定轉紅黑樹」（還要容量 ≥ 64，否則先 resize）
+
+---
+
+### Q3. IoC / DI 與 Bean 生命週期？
+
+**重點**
+
+- IoC：物件建立與相依關係交給容器；DI 是實現手段
+- 三種注入：建構子（推薦）、setter、欄位（不推薦，難測試、可能 null）
+- 生命週期：`BeanDefinition` 載入 → 實例化 → 屬性填充 → `Aware` 回呼 → `BeanPostProcessor#before` → `@PostConstruct`／`afterPropertiesSet`／`init-method` → `BeanPostProcessor#after`（**AOP 代理在這一步產生**）→ 使用 → `@PreDestroy`
+- 本專案全部用建構子注入，所以 `ClaimServiceTest` 可以不啟動 Spring 直接 `new`
+
+**延伸討論**
+
+- 循環依賴怎麼解？→ 三級快取（singletonObjects / earlySingletonObjects / singletonFactories），**只對 setter／欄位注入有效**；建構子注入無法解，會直接報錯
+- `@PostConstruct` 裡可以呼叫其他 bean 嗎？→ 可以，但交易代理可能還沒完全套用；需要交易請用 `ApplicationRunner` 或事件
+- prototype bean 誰負責銷毀？→ 容器不管，呼叫端自己處理
+
+**常見誤解**
+
+- 說「建構子注入也能解循環依賴」
+- 說「BeanPostProcessor 在初始化之後才執行」（before 在初始化前）
+
+---
+
+### Q4. Spring Boot 自動配置怎麼運作？
+
+**重點**
+
+- `@SpringBootApplication` = `@SpringBootConfiguration` + `@EnableAutoConfiguration` + `@ComponentScan`
+- `@EnableAutoConfiguration` 會載入 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` 列出的配置類
+- 每個自動配置都掛條件：`@ConditionalOnClass`、`@ConditionalOnMissingBean`、`@ConditionalOnProperty`
+- 「使用者自訂優先」：你定義了 `DataSource`，自動配置就退讓
+- `starter` 只是「一組相依 + 對應的自動配置」
+
+**延伸討論**
+
+- 怎麼看哪些自動配置生效？→ `--debug` 或 `/actuator/conditions`
+- 怎麼排除某個自動配置？→ `@SpringBootApplication(exclude = ...)` 或 `spring.autoconfigure.exclude`
+- 為什麼 `application.yml` 能覆蓋預設？→ 外部化配置的優先順序（命令列 > 環境變數 > profile yml > application.yml > 預設值）
+
+**常見誤解**
+
+- 說「自動配置是掃描 classpath 後自動 new 物件」（少了條件判斷與退讓機制）
+
+---
+
+### Q5. REST API 你會怎麼設計？
+
+**重點**
+
+- 資源導向：`/api/v1/claims`、`/api/v1/claims/{id}`；動詞交給 HTTP method
+- `POST` 建立 → **201 + `Location` header**；`GET` 查詢 → 200；`DELETE` → 204
+- `PUT` 全量取代、`PATCH` 部分更新；`PUT` / `DELETE` 應具 **idempotency**
+- 錯誤也要有結構：本專案統一 `{code, message, data}`，並用 `code` 表達業務語意
+- 版本化：路徑 `/v1`，最簡單也最常見
+
+**延伸討論**
+
+- `POST` 重複送會建兩筆怎麼辦？→ idempotency key（後續的給付冪等就是這個主題）
+- 為什麼不把 entity 直接回傳？→ 洩漏內部欄位、lazy 序列化、schema 變更等於 API 破壞性變更
+- 400 和 409 怎麼分？→ 400 是格式／驗證錯誤；409 是狀態衝突（重複、版本不合）
+
+**常見誤解**
+
+- `POST` 回 200
+- 用 GET 做「改變狀態」的操作
+
+---
+
+### Q6. Validation 與全域例外處理怎麼做？
+
+**重點**
+
+- 在**邊界**驗證：`@Valid @RequestBody`，DTO 上用 `@NotBlank`、`@NotNull`、`@DecimalMin`、`@Digits`
+- 失敗丟 `MethodArgumentNotValidException` → `@RestControllerAdvice` 統一轉 400
+- 業務例外（`ClaimNotFoundException`）→ 404；資料衝突 → 409
+- **4xx 是請求方的錯，5xx 是伺服器的錯**：JSON 格式錯誤也曾被我錯放到 500，已修正為 `INVALID_REQUEST` 400
+- 保底 `Exception` handler 只回通用訊息，**完整 stack trace 只進 log**（避免洩漏內部結構與個資）
+
+**延伸討論**
+
+- `@ControllerAdvice` 怎麼挑 handler？→ 最具體的例外型別優先
+- 驗證訊息怎麼在地化？→ `messages.properties` + `MessageSource`
+- 為什麼要 `@Digits(fraction = 2)`？→ 金額只接受兩位小數，錯在入口就擋掉
+
+**常見誤解**
+
+- 把格式錯誤回 500（會讓監控誤報、前端誤以為可重試）
+- 把 exception message 原樣回給前端
+
+---
+
+### Q7. `@Transactional` 的行為與陷阱？
+
+**重點**
+
+- 原理：Spring AOP 代理在方法前後開／提交交易；**自我呼叫（`this.xxx()`）不經過代理 → 失效**
+- 傳播：`REQUIRED`（預設，加入或新開）、`REQUIRES_NEW`（新連線、外層 suspend；本專案的稽核**沒有**用它，見第三節）
+- rollback：預設只對 `RuntimeException` / `Error`；checked exception 要 `rollbackFor`
+- `readOnly = true`：關閉 dirty checking、可走唯讀連線
+- 交易內**不要**呼叫外部 API／寄信，會拉長連線與鎖的持有時間
+- `private`、`final` 方法加 `@Transactional` 無效
+
+**延伸討論**
+
+- 交易 rollback 後 catch 例外繼續用會怎樣？→ 交易已 mark rollback-only，commit 時拋 `UnexpectedRollbackException`
+- 交易邊界該畫在哪？→ Service 的 public 業務方法；Controller 不開
+- 為什麼 `open-in-view=false` 要搭配 DTO？→ 交易結束 entity 就 detached，lazy 關聯在序列化時會爆
+
+**常見誤解**
+
+- 說「加在 private 方法上也有效」
+- 說「checked exception 也會自動 rollback」
+
+---
+
+### Q8. 單元測試、切片測試、整合測試怎麼分工？
+
+**重點**
+
+- **unit**：只測一個類別，協作者 mock；毫秒級。本專案 `ClaimServiceTest` 用建構子注入 + Mockito，不啟動 Spring
+- **slice**：只載入一層，如 `@WebMvcTest`（MVC）、`@DataJpaTest`（JPA）
+- **integration**：`@SpringBootTest` + 真外部服務；本專案用 **Testcontainers 起真 MySQL**，Flyway 每次重建 schema
+- 為什麼不用 H2？→ 方言、collation、鎖、隔離級別都不同，會出現「H2 綠、MySQL 紅」
+- 測試隔離：`@Transactional` 讓每個測試 rollback（**`RANDOM_PORT` 無效**，因為不同執行緒／連線）
+
+**延伸討論**
+
+- `ddl-auto=validate` 驗什麼？→ 表／欄位存在與 JDBC 型別；**不驗 precision、unique、index**
+- 所以約束怎麼測？→ 另外寫 repository 測試，例如重複 `claim_no` 必須拋 `DataIntegrityViolationException`
+- `saveAndFlush` 後 `findById` 為什麼拿到舊值？→ 一級快取命中；要看 DB 真值需 `entityManager.clear()`
+
+**常見誤解**
+
+- 說「H2 跟 MySQL 行為一樣」
+- 說「有 integration test 就不用 unit test」（回饋太慢）
+
+---
+
+### Q9. 索引怎麼設計？什麼情況用不到？
+
+**重點**
+
+- InnoDB 用 **B+ tree**：非葉節點只存 key、葉節點以鏈結串列相連 → 樹矮、範圍掃描快
+- 主鍵是**聚簇索引**（資料在葉節點）；二級索引葉節點存主鍵 → 查非索引欄位要**回表**
+- **覆蓋索引**：查詢欄位全在索引內 → `Using index`，不回表
+- **最左前綴**：`(status, created_at)` 沒有 `status` 條件時，`created_at` 無法單獨用來過濾／排序
+- 用不到索引：`LIKE '%abc'`、欄位加函式（`WHERE DATE(created_at)=...`）、型別不一致、選擇性太低
+- `Using filesort` 代表無法用索引順序滿足 `ORDER BY`
+
+**延伸討論**
+
+- 索引越多越好嗎？→ 不是：每個 INSERT 要維護 B+ tree、佔磁碟與 buffer pool、優化器更難選
+- 怎麼確認索引有效？→ `EXPLAIN`（`type`、`key`、`key_len`、`Extra`）+ `EXPLAIN ANALYZE` 看實際耗時；本專案 129ms → 3.49ms
+- ASC 索引能服務 `ORDER BY ... DESC` 嗎？→ 可以，`Backward index scan`；混合方向才需要降序索引
+
+**常見誤解**
+
+- 說「索引一定讓查詢變快」（小表、低選擇性、回表成本都可能讓它變慢）
+- 說「`type=index` 就是全表掃描」
+
+---
+
+### Q10. 分頁怎麼做？深分頁有什麼問題？
+
+**重點**
+
+- `LIMIT offset, size`：MySQL 仍要**掃過並丟棄**前 `offset` 列，成本隨頁碼線性上升
+- 深分頁解法：**keyset pagination**（`WHERE (created_at, id) < (?, ?)`），效能穩定、但不能跳頁
+- `COUNT(*)` 也是成本：Spring Data 的 `Page` 會多發一條 count；可用 `Slice`（只回 `hasNext`）、快取總數、或改「載入更多」
+- 排序一定要有 **tie-breaker**（例如 `id`），否則同時間的資料在翻頁時可能重複或遺漏
+- 本專案：`page` 0-based、`size` 上限 100、排序 `createdAt DESC, id DESC`
+
+**延伸討論**
+
+- 為什麼不直接把 `Page` 序列化回前端？→ `PageImpl` 的 JSON 結構不穩定，且暴露 `pageable`、`sort` 等內部欄位
+- offset 分頁 vs keyset 分頁怎麼選？→ 後台表格需要跳頁 → offset；無限滾動／時間軸 → keyset
+- 為什麼 `size` 要設上限？→ 防止 `size=1000000` 造成 DB 與記憶體壓力
+
+**常見誤解**
+
+- 說「`LIMIT 100000, 20` 只掃 20 列」
+- 分頁排序只用 `created_at`（沒有唯一鍵 tie-breaker）
+
+---
+
+## 二、狀態機、樂觀鎖與派案併發
+
+### Q11. 狀態機怎麼設計？非法轉移為什麼回 409？
+
+**重點**
+
+- 用 `EnumMap<ClaimStatus, Set<ClaimStatus>>` 宣告合法轉移表；`ClaimStatus.canTransitionTo()` 判斷，`Claim.transitionTo()` 只在合法時改狀態。
+- 合法流轉：`SUBMITTED → UNDER_REVIEW → APPROVED／REJECTED → PAID`；API 是 `PATCH /api/v1/claims/{id}/status`。
+- 非法轉移丟 domain 例外，由 `GlobalExceptionHandler` 轉 `409 INVALID_STATUS_TRANSITION`。
+- 用轉換表而不是 `if/else`：規則集中一處、可窮舉測試、新增狀態只改一處。
+- 409 而非 400：請求格式正確，是與目前資源狀態衝突（例：`PAID` 不能再回 `SUBMITTED`）。
+- 狀態機是 domain 規則，不能只靠前端或 DB constraint 擋。
+
+**延伸討論**
+
+- 非法狀態轉移與樂觀鎖衝突都回 409，但 `code` 不同：`INVALID_STATUS_TRANSITION`、`CONCURRENT_UPDATE`。
+- 若未來狀態變多、需要不同角色才能轉移，可把「角色 × 狀態」放進轉換表，而不是散在 service。
+
+**常見誤解**
+
+- 把非法狀態轉移回 400（請求本身合法，錯在目前狀態）。
+- 只在 Controller 檢查狀態，service 沒有 guard。
+
+---
+
+### Q12. 為什麼派案不直接改狀態？
+
+**重點**
 
 - 派案（assign）只設定 `assignee`；案件狀態仍由 `ClaimStatus` 狀態機管理。
 - 規則：只有 `SUBMITTED` 且 `assignee` 為 `null` 的案件可以派案；派案後 `assignee` 不可覆寫。
@@ -17,23 +276,23 @@
 - 本專案：派案後 `status` 仍是 `SUBMITTED`，回應的 `version` 從 0 變 1，代表確實寫入 DB。
 - 現實語意：主管先派案，理賠員之後才開始審核；「派給誰」和「進行到哪」是兩個維度。
 
-**追問**
+**延伸討論**
 
-- 已派案可以換人嗎？→ 目前回 409；換人應是獨立的 reassign 用例，需記錄原指派人与原因。
+- 已派案可以換人嗎？→ 目前回 409；換人應是獨立的 reassign 用例，需記錄原指派人員與原因。
 - 派案後可以取消嗎？→ 需要 unassign 用例，且要定義哪些狀態允許取消。
 - 誰能派案？→ 目前沒有權限模型；正式系統要角色（例如主管）＋稽核紀錄。
 - `assignee` 為什麼不用關聯表？→ 目前是單一指派、無人員主檔；若需要「一人多案、案件歷程」再正規化。
 
-**地雷**
+**常見誤解**
 
 - 把「派案」和「開始審核」當成同一件事。
 - 用 `status` 欄位兼任「有沒有指派」，造成狀態爆炸。
 
 ---
 
-### Q2. `@Version` 樂觀鎖怎麼運作？什麼時候進版？
+### Q13. `@Version` 樂觀鎖怎麼運作？什麼時候進版？
 
-**60 秒版**
+**重點**
 
 - Entity 欄位加 `@Version Long version`；Hibernate 在 **flush** 時產生：
 
@@ -47,23 +306,23 @@ WHERE id = ? AND version = ?
 - **遞增發生在 flush，不是呼叫 setter 時**。所以 service 要 `flush()` 之後再組 DTO，回應的 `version`、`updatedAt` 才是 DB 的結果。
 - 本專案 `assign` 與 `changeStatus` 都走「`findById` → 改狀態 → `flush()` → map DTO」。
 
-**追問**
+**延伸討論**
 
 - 為什麼不用 `synchronized`？→ 只保護單一 JVM；多節點、多執行個體無效，且會讓交易變長。
 - 兩個交易改不同欄位會衝突嗎？→ 會，版本是整列的；這是樂觀鎖的粗粒度代價。
 - 悲觀鎖差在哪？→ `SELECT ... FOR UPDATE` 先拿資料列鎖，第二個請求會**等**，不是失敗。
 - 重試要放哪一層？→ 由呼叫端（API client 或上層服務）重讀最新版本後重試；重試要有次數上限與 backoff。
 
-**地雷**
+**常見誤解**
 
 - 以為呼叫 `save()` 或改完欄位就會進版（要 flush／commit）。
 - 把 `@Version` 說成「分散式鎖」——它只保護同一個資料庫的同一列。
 
 ---
 
-### Q3. 悲觀鎖、樂觀鎖、Redis 分散式鎖怎麼選？
+### Q14. 悲觀鎖、樂觀鎖、Redis 分散式鎖怎麼選？
 
-**60 秒版**
+**重點**
 
 | 面向 | 悲觀鎖 | 樂觀鎖 | Redis 分散式鎖 |
 |---|---|---|---|
@@ -79,14 +338,14 @@ WHERE id = ? AND version = ?
 - Redis 鎖的必要細節：`SET NX PX` 一次完成「不存在才設定＋過期」；value 放隨機 token；解鎖用 Lua 先比對 token 再刪，避免解到別人的鎖；TTL 防持有者崩潰造成死鎖；長交易需要 watchdog 續期。
 - Redis 鎖**不能取代** DB 的唯一鍵、版本欄位或交易；它只降低跨行程同時執行的機率。
 
-**追問**
+**延伸討論**
 
 - 為什麼解鎖要 token？→ 避免 A 的鎖過期後被 B 拿到，A 卻把 B 的鎖刪掉。
 - 為什麼解鎖要用 Lua？→ 「比對＋刪除」必須原子，否則比對完、刪除前可能被別人取走。
 - TTL 太短／太長？→ 太短：工作沒做完鎖就過期；太長：持有者崩潰後其他人等太久。
 - Redlock 一定安全嗎？→ 多節點可降低單點失效，但仍依賴時鐘與網路假設，學術與工程界仍有爭議；能用 DB 約束解決就不要靠它。
 
-**地雷**
+**常見誤解**
 
 - 用 Redis 鎖保護「單一 DB 交易」——多繞一圈，還沒有 DB 交易的一致性。
 - 忘記 TTL，或解鎖不比對 token。
@@ -94,9 +353,9 @@ WHERE id = ? AND version = ?
 
 ---
 
-### Q4. 10 個執行緒的併發測試怎麼寫才穩定？
+### Q15. 10 個執行緒的併發測試怎麼寫才穩定？
 
-**60 秒版**
+**重點**
 
 - 目標：10 個執行緒同時派案同一張案件，**只有 1 個成功、9 個版本衝突**。
 - 三個坑：
@@ -107,13 +366,13 @@ WHERE id = ? AND version = ?
 - MySQL 角度：`SELECT` 在 REPEATABLE READ 下建立快照；`UPDATE ... WHERE version = 0` 是 current read，會看最新已 commit 的資料，所以只有第一個成功。
 - 例外要分類：只把 `ObjectOptimisticLockingFailureException` 算衝突，其他例外單獨收集，避免把逾時或 SQL 錯誤誤判成衝突。
 
-**追問**
+**延伸討論**
 
 - 為什麼不直接呼叫 `claimService.assign`？→ service 內部的 `findById` 與 `flush` 之間沒有 hook 可以放 barrier；service 路徑另由 API 測試覆蓋，這裡驗證的是同一組 JPA 操作。
 - 為什麼不使用 `@DirtiesContext`？→ 容器與 context 共用較快；測試資料用隨機 `claimNo` 避免衝突。
 - 可以測悲觀鎖版本嗎？→ 可以，把 barrier 放在 `SELECT ... FOR UPDATE` 之後，結果會是「1 成功、9 個讀到已派案後回 409」，而不是版本例外。
 
-**地雷**
+**常見誤解**
 
 - 只用 start latch 就宣稱「已驗證併發」。
 - 在測試方法加 `@Transactional`，或把任何例外都算成衝突。
@@ -121,17 +380,17 @@ WHERE id = ? AND version = ?
 
 ---
 
-### Q5. 樂觀鎖防不了什麼？
+### Q16. 樂觀鎖防不了什麼？
 
-**60 秒版**
+**重點**
 
 - 樂觀鎖只防「**同時**寫入同一列」的 lost update。
 - 防不了 **stale decision**：使用者早上看到 `SUBMITTED`，下午才按核准；伺服器每次都讀最新狀態，若已變成 `UNDER_REVIEW`，照樣核准成功。要做到「根據我看到的版本才能改」，API 要收 `If-Match` 或 body 帶 `expectedVersion`，service 比對後才放行。
 - 防不了 **重試風暴**：衝突時若無上限地自動重試，會把 DB 打更慘；要 backoff＋jitter＋次數上限。
-- 防不了 **非冪等副作用**：例如給付金流，重試可能重複付款；需要冪等鍵（D15）。
+- 防不了 **非冪等副作用**：例如給付金流，重試可能重複付款；需要冪等鍵（後續的給付冪等）。
 - 防不了 **跨服務一致性**：需要 outbox／saga 等模式，不是單一 DB 的版本欄位能處理。
 
-**追問**
+**延伸討論**
 
 - 409 對 client 的意義？→ 「你的請求沒有套用，請重讀最新資源再決定」；不是 500，也不該無限重試。
 - 什麼時候適合用條件式 UPDATE？→ 高衝突、命令式操作、可接受回傳受影響列數；例如 `UPDATE ... WHERE assignee IS NULL`。缺點是繞過 entity 的 `@PreUpdate` 與 domain guard，`updated_at` 要自己設。
@@ -146,7 +405,7 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 
 受影響 1 列 → 成功；0 列 → 已被派案或狀態不符，回 409。少一次 `SELECT`、不靠例外控制流程，但生命週期回呼與業務規則要自己補。
 
-**地雷**
+**常見誤解**
 
 - 把 409 當成 500，或無限量自動重試。
 - 以為有 `@Version` 就不需要冪等鍵。
@@ -154,7 +413,7 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 
 ---
 
-## D9 實測
+### 實測數據
 
 | 項目 | 結果 |
 |---|---|
@@ -166,11 +425,11 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 
 ---
 
-## D10：稽核、交易邊界與隔離級別
+## 三、稽核、交易邊界與隔離級別
 
-### Q1. 為什麼稽核要和業務寫在同一個交易？
+### Q17. 為什麼稽核要和業務寫在同一個交易？
 
-**60 秒版**
+**重點**
 
 - 業務更新與稽核 insert 都在同一個 `@Transactional`：commit 一起成功、rollback 一起消失。
 - 不會出現「狀態改了但沒紀錄」或「狀態沒改、稽核卻說改了」。
@@ -178,23 +437,23 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 - 例外：若合規要求「失敗也要留紀錄」，應另建失敗事件／outbox，而不是把成功路徑的稽核切成獨立交易。
 - 本專案：`changeStatus`／`assign` 先改 entity、`flush()`，再 `claimAuditRepository.save(...)`，全部在同一個交易。
 
-**追問**
+**延伸討論**
 
 - `REQUIRED` 與 `REQUIRES_NEW` 差在哪？→ `REQUIRED` 加入現有交易；`REQUIRES_NEW` 掛起外層、開新交易、獨立 commit。
 - 同交易內寫入順序重要嗎？→ 原子性由交易保證；順序影響鎖與可見性，但不影響 all-or-nothing。
 - 稽核表要不要 FK？→ 不一定要。稽核要長期保留，FK 會讓案件刪除受限；用 `claim_id` + index，參照完整性由應用維護。
 - `actor` 從哪來？→ 目前是 `X-Actor` header（預設 `system`），正式系統接 `SecurityContext` 的 principal。
 
-**地雷**
+**常見誤解**
 
 - 把稽核寫在交易外（或 `REQUIRES_NEW`）還說有原子性。
 - 稽核表允許 UPDATE／DELETE；稽核應該是 append-only。
 
 ---
 
-### Q2. 怎麼測交易 rollback？
+### Q18. 怎麼測交易 rollback？
 
-**60 秒版**
+**重點**
 
 - 測試方法**不加** `@Transactional`：測試自己的交易還沒結束，無法觀察「rollback 後的狀態」。
 - 用 `TransactionTemplate` 開交易 → 呼叫 service（`REQUIRED` 加入）→ 故意丟例外 → template 回滾。
@@ -202,22 +461,22 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 - 這支測試會抓到：service 把稽核改成 `REQUIRES_NEW`、或把稽核寫到交易外。
 - 反向再測 commit：`status` 已變、`version = 1`、稽核 1 筆。
 
-**追問**
+**延伸討論**
 
 - 為什麼不用 mock 讓 audit save 丟例外？→ 可以，但 `TransactionTemplate` + 真 DB 更接近 production，也不用替換 bean（避免 context 分裂）。
 - 例外類型要斷言嗎？→ 至少斷言例外往外丟、後續讀到舊值；比對訊息容易耦合。
 - 為什麼 `flush()` 在稽核之前？→ 讓 `version`／`updatedAt` 先回填，回應才是 DB 的結果；原子性不受影響。
 
-**地雷**
+**常見誤解**
 
 - 在 `@Transactional` 測試裡斷言「rollback 後沒資料」。
 - 只驗證 claim 回滾，沒驗證 audit（或反之）。
 
 ---
 
-### Q3. 隔離級別與 MVCC
+### Q19. 隔離級別與 MVCC
 
-**60 秒版**
+**重點**
 
 | 級別 | Dirty read | Non-repeatable read | Phantom | InnoDB 行為 |
 |---|---|---|---|---|
@@ -230,23 +489,23 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 - **current read**：`SELECT ... FOR UPDATE`、`UPDATE`、`DELETE` 讀最新已 commit 資料，搭配 next-key lock 防範圍插入。
 - 本機實測：RC 第二次 SELECT 由 10 → 20；RR 第二次仍 10，commit 後才 20；RR 的 `COUNT(*)` 仍 1，但 `FOR UPDATE` 看到 2 列。
 
-**追問**
+**延伸討論**
 
 - 為什麼 RR 的一般 SELECT 沒有 phantom？→ 快照讀、不加鎖；不是靠 next-key lock。
 - Phantom 什麼時候會出現？→ 加鎖讀／更新時，或 RC 下的重複查詢。
 - Gap lock 是什麼？→ next-key lock = record lock + gap lock，阻止其他交易在範圍內插入。
 - 隔離級別越高越好嗎？→ 不；鎖與 undo 成本、deadlock 機率都上升。
 
-**地雷**
+**常見誤解**
 
 - 說「RR 完全沒有 phantom」——只對一致讀成立。
 - 把 MVCC 說成「每個交易複製一份資料」。
 
 ---
 
-### Q4. Lost update 怎麼發生、怎麼解？
+### Q20. Lost update 怎麼發生、怎麼解？
 
-**60 秒版**
+**重點**
 
 - 兩個交易都讀到 10，各自計算 11，先後寫回 11；兩邊都成功，但只加了一次。
 - 解法：
@@ -255,20 +514,20 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
   3. `@Version`（樂觀鎖，衝突回 409）
 - 選型看衝突率與重試成本；跨服務才考慮 Redis 鎖。
 
-**追問**
+**延伸討論**
 
 - 為什麼 `v = v + 1` 不會 lost update？→ 讀與寫在同一條 SQL，由 DB 在 current read 上計算。
 - 樂觀鎖與悲觀鎖怎麼選？→ 衝突低選樂觀（不 block）；衝突高、交易短選悲觀。
 - 隔離級別能解決嗎？→ 不能取代應用層的 read-modify-write 保護；RR 只保證快照一致。
 
-**地雷**
+**常見誤解**
 
 - 用「先 SELECT 再 UPDATE」處理計數／餘額，卻沒有鎖或版本。
 - 以為提高隔離級別就自動解決 lost update。
 
 ---
 
-## D10 實測
+### 實測數據
 
 | 實驗 | 設定 | 觀察 |
 |---|---|---|
@@ -281,11 +540,11 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 
 ---
 
-## D11：Redis cache-aside 與快取三兄弟
+## 四、Redis cache-aside 與快取三兄弟
 
-### Q1. cache-aside 的讀取路徑怎麼設計？
+### Q21. cache-aside 的讀取路徑怎麼設計？
 
-**60 秒版**
+**重點**
 
 - 讀：Redis `GET claim:v1:{id}` → hit 直接回；miss 查 DB → 寫回 Redis（設 TTL）→ 回。
 - key 帶 `v1`：DTO 結構一改就升版，避免舊 JSON 反序列化失敗。
@@ -295,23 +554,23 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 - 封裝在 `ClaimCacheService`：Controller 的 GET 走它，`ClaimService` 完全不知道快取存在。
 - 指標：`claim.cache.requests{result=hit|miss|null_hit|redis_error}`。
 
-**追問**
+**延伸討論**
 
 - 為什麼不把快取寫進 `ClaimService.getById`？→ 讀取加速與 domain 邏輯分開；`ClaimService` 也被寫入路徑呼叫，混進去會讓快取語意不清楚。
 - 為什麼用 cache-aside 而不是 write-through？→ 按需載入、實作簡單、快取層故障不影響寫入；代價是第一次一定 miss。
 - 為什麼不用 `@Cacheable`？→ 可以，但 null 快取、TTL jitter、降級、metric 都要自訂；先手寫看清楚每個分支。
 - Jackson 3：Boot 4 用 `tools.jackson.*`，`ObjectMapper`／`JsonMapper` 都在 `tools.jackson.databind`；`JsonProcessingException` 已改成 unchecked 的 `JacksonException`。
 
-**地雷**
+**常見誤解**
 
 - 把快取當資料來源，Redis 掛掉就整個 API 500。
 - key 沒有版本或 namespace，改 DTO 後舊資料反序列化失敗。
 
 ---
 
-### Q2. 快取穿透（penetration）怎麼防？
+### Q22. 快取穿透（penetration）怎麼防？
 
-**60 秒版**
+**重點**
 
 - 穿透：查「不存在」的 id，DB 永遠沒有、快取永遠 miss，每次都打 DB；惡意輪詢會直接打爆 DB。
 - 本專案：DB 回 `ClaimNotFoundException` 時，寫入 `__NULL__` sentinel，TTL 30 秒；下次同 id 直接回 404。
@@ -319,87 +578,87 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 - 其他做法：Bloom filter（先擋不存在 id）、介面層 rate limit／WAF、參數格式驗證。
 - sentinel 只防「同一個 id 重複查」；攻擊者每次換新 id 仍會 miss，所以還需要 rate limit。
 
-**追問**
+**延伸討論**
 
 - 為什麼不存空物件？→ 空物件會讓「不存在」與「存在但空」難分辨；sentinel 語意明確。
 - 為什麼不用 `SETNX`？→ 這裡是讀取路徑，直接 `SET ... EX` 即可。
 - 快取 null 會不會造成不一致？→ 30 秒內若真的新建同 id（id 由 DB 產生，機率低），可接受。
 
-**地雷**
+**常見誤解**
 
 - 快取 null 但 TTL 設 5 分鐘，新建資料後長時間 404。
 - 只靠 sentinel，沒有 rate limit，仍被大量不同 id 打穿。
 
 ---
 
-### Q3. 快取雪崩（avalanche）怎麼防？
+### Q23. 快取雪崩（avalanche）怎麼防？
 
-**60 秒版**
+**重點**
 
 - 雪崩：大量 key 在同一時間過期（或 Redis 重啟），所有請求同時回 DB。
 - 本專案：TTL 加 0–60 秒 jitter，把過期時間打散。
 - 其他做法：多層快取（local + Redis）、Redis 叢集／哨兵、DB 限流與斷路器、快取預熱。
 - jitter 只解決「同時過期」，不解決「Redis 整個掛掉」；後者要靠降級與容量規劃。
 
-**追問**
+**延伸討論**
 
 - jitter 放前端還是後端？→ 寫入快取時就決定 TTL（後端），不要讓 client 決定。
 - TTL 越長越好嗎？→ 越長越省 DB，但越不新鮮；要跟一致性需求一起看。
 
-**地雷**
+**常見誤解**
 
 - 所有 key 都用固定 5 分鐘 TTL，整批同時過期。
 - 以為 jitter 可以取代降級機制。
 
 ---
 
-### Q4. 快取擊穿（breakdown）是什麼？
+### Q24. 快取擊穿（breakdown）是什麼？
 
-**60 秒版**
+**重點**
 
 - 擊穿：**單一熱門 key** 過期瞬間，大量併發請求同時 miss，全部回 DB。
 - 解法：single-flight／mutex（只有一個請求回 DB，其他等結果）、邏輯過期（value 內放到期時間，背景非同步更新）、熱 key 不設 TTL。
 - 與雪崩差別：雪崩是「很多 key 同時過期」，擊穿是「一個熱 key 過期」。
-- 本專案 D11 尚未處理；目前靠 TTL 5 分鐘 + DB 可承受。
+- 本專案尚未處理；目前靠 TTL 5 分鐘 + DB 可承受。
 
-**追問**
+**延伸討論**
 
 - 為什麼不能用 `synchronized`？→ 多實例無效；要用 Redis `SET NX` 或分散式鎖。
 - 邏輯過期會不會讀到舊值？→ 會，但換來不阻塞；適合可容忍短暫舊值的資料。
 
-**地雷**
+**常見誤解**
 
 - 把擊穿與雪崩混為一談。
 - 用 JVM 鎖處理跨實例的熱 key。
 
 ---
 
-### Q5. 快取與 DB 的一致性怎麼談？
+### Q25. 快取與 DB 的一致性怎麼談？
 
-**60 秒版**
+**重點**
 
 - cache-aside 的寫入順序：**先更新 DB、再刪快取**（不是更新快取）。
 - 先刪快取再更新 DB：刪完到更新完成之間，其他請求會把舊值載回快取，留下長時間舊資料。
 - 刪快取失敗：可重試、延遲雙刪（更新後延遲幾百 ms 再刪一次）、或用 outbox／binlog 補償。
-- 本專案 D11 還沒做失效：`PATCH`／`assign` 後 GET 最長 5 分鐘可能讀到舊值，這是已知限制，D12 補。
+- 本專案在寫入（`PATCH`／`assign`）commit 後刪除快取（見第五節）；殘留競態窗口仍在（下述），延遲雙刪未做。
 - 讀寫競態：更新 DB → 刪快取 → 另一個讀請求在「刪除前」讀到舊 DB 並在「刪除後」寫回快取，仍可能短暫舊值；延遲雙刪可降低窗口。
 
-**追問**
+**延伸討論**
 
 - 為什麼是刪快取而不是更新快取？→ 更新快取要處理併發寫入順序，刪除讓下次讀自然回源。
 - 可以接受最終一致嗎？→ 看業務；案件查詢通常可接受秒級～分鐘級舊值，但給付金額不行。
 - 多實例有差嗎？→ 刪的是 Redis 共享 key，多實例一致；若是 local cache 就要另外處理。
 
-**地雷**
+**常見誤解**
 
 - 「先刪快取再寫 DB」還說保證一致。
 - 寫入後只在單一實例清 local cache。
 
 ---
 
-### Q6. 怎麼測試快取？
+### Q26. 怎麼測試快取？
 
-**60 秒版**
+**重點**
 
 - Testcontainers 同時起 MySQL 與 Redis；`@ServiceConnection` 自動注入連線資訊，不用手寫 `@DynamicPropertySource`。
 - 測 hit／miss 用 Micrometer counter 的**差值**，不要斷言絕對值（同 context 的測試會累加）。
@@ -408,20 +667,20 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 - 測壞資料：手動塞 `{broken-json`，驗證被刪除並回源重寫。
 - **陷阱**：`@Transactional` 測試只回滾 MySQL，不會回滾 Redis；測試前要清 `claim:v1:*`，否則測試順序會影響結果。
 
-**追問**
+**延伸討論**
 
 - 為什麼 counter 用差值？→ `MeterRegistry` 是 context 級別，測試之間會共用。
 - 為什麼不 mock Redis？→ 快取行為（TTL、sentinel、序列化）就是重點，mock 掉就測不到。
 - `@ServiceConnection` 對 `GenericContainer` 有效嗎？→ 有效，Boot 用 image repository（`redis`）比對；用 `com.redis:testcontainers-redis` 的 `RedisContainer` 則是型別比對。
 
-**地雷**
+**常見誤解**
 
 - 只測「有寫入 Redis」，沒測 TTL、sentinel、壞資料。
 - 在 `@Transactional` 測試裡假設 Redis 會跟著回滾。
 
 ---
 
-## D11 實測
+### 實測數據
 
 | 項目 | 結果 |
 |---|---|
@@ -433,15 +692,15 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 | Redis 故障 | 設計為記 `redis_error` 並 fallback DB（未做 Chaos 測試） |
 | 測試容器 | MySQL 8.4 + Redis 7.4；`RedisContainer`（`com.redis:testcontainers-redis:2.2.4`）+ `@ServiceConnection` |
 
-> 已知限制：寫入路徑尚未失效快取（D12）；熱 key 擊穿未處理；列表查詢未快取。
+> 已知限制：熱 key 擊穿未處理；列表查詢未快取；延遲雙刪未做。
 
 ---
 
-## D12：快取失效與一致性
+## 五、快取失效與一致性
 
-### Q1. 寫入後為什麼是「刪快取」而不是「更新快取」？
+### Q27. 寫入後為什麼是「刪快取」而不是「更新快取」？
 
-**60 秒版**
+**重點**
 
 - cache-aside 的寫入順序：**先更新 DB，commit 後再刪快取**。
 - 不更新快取的原因：兩個併發寫入的「更新快取」順序可能跟 DB commit 順序相反，留下舊值；刪除則讓下一次讀自然回源，沒有排序問題。
@@ -449,22 +708,22 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 - 刪除失敗時：交易已 commit，不能回滾；記 warn，靠 TTL（5 分鐘）保底，必要時重試或 outbox／binlog 補償。
 - 刪除不是「保證一致」，只是把不一致窗口縮到最短（通常毫秒級）。
 
-**追問**
+**延伸討論**
 
 - 更新快取會怎樣？→ 兩個寫入交錯時，較晚 commit 的值可能被較早的值覆蓋，除非用版本號做條件寫入。
 - TTL 的角色？→ 最後一道保險；任何失效機制失效時，資料最多舊 TTL 這麼久。
 - 可以接受最終一致嗎？→ 案件查詢多半可以；給付金額、餘額不行，應直接讀 DB 或用更強的機制。
 
-**地雷**
+**常見誤解**
 
 - 先刪快取再更新 DB，還說不會有舊值。
 - 把「刪快取失敗」當成寫入失敗而 rollback 業務交易。
 
 ---
 
-### Q2. 什麼時候刪？交易內還是 commit 後？
+### Q28. 什麼時候刪？交易內還是 commit 後？
 
-**60 秒版**
+**重點**
 
 - **commit 後刪**（本專案）：用 `@TransactionalEventListener(phase = AFTER_COMMIT)`。
 - 交易內刪的競態：刪除後、commit 前，另一個讀請求 miss → 讀 DB 看到舊值（新值還沒 commit）→ 把舊值寫回快取；commit 後快取就是舊的。
@@ -472,45 +731,45 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 - listener 在 commit 後同步執行（同一執行緒），所以回應送出前已完成刪除。
 - 刪除失敗已無法回滾交易；catch `DataAccessException`、記 warn，靠 TTL。
 
-**追問**
+**延伸討論**
 
 - 用 `@EventListener` 會怎樣？→ 交易還沒 commit 就刪，會出現上面的競態；rollback 時也會白刪。
 - 用 `TransactionSynchronization` 可以嗎？→ 可以，`AFTER_COMMIT` 本質就是它；事件寫法比較乾淨、可測試。
 - listener 裡再開交易可以嗎？→ 可以但不必要；刪 Redis 不需要 DB 交易。
 - 沒有交易時發布事件？→ 預設不執行；需要時加 `fallbackExecution = true`。
 
-**地雷**
+**常見誤解**
 
 - 在 `@Transactional` 方法裡直接 `redis.delete()` 就宣稱一致。
 - 把 `AFTER_COMMIT` 的例外往外丟，讓呼叫端以為業務失敗（其實已 commit）。
 
 ---
 
-### Q3. 為什麼用事件，而不是直接在 `ClaimService` 呼叫快取？
+### Q29. 為什麼用事件，而不是直接在 `ClaimService` 呼叫快取？
 
-**60 秒版**
+**重點**
 
 - `ClaimCacheService` 已經依賴 `ClaimService`（miss 回源）；若 `ClaimService` 再依賴 `ClaimCacheService`，就是循環依賴。
 - 事件讓方向變成單向：domain 只說「案件變了」，快取層自己決定怎麼處理。
 - 事件只帶 `claimId`：不把 entity 或 DTO 放進事件，避免 listener 拿到過期資料、也避免洩漏領域物件。
 - `ClaimService` 的三個寫入點：`changeStatus`、`assign` 發布事件；`create` 不用（新 id 沒有快取）。
 
-**追問**
+**延伸討論**
 
 - 事件遺失怎麼辦？→ 同步的 Spring event 不會「遺失」，但 listener 失敗不影響交易；需要可靠性就改 outbox／訊息佇列。
 - 事件可以非同步嗎？→ `@Async` + `AFTER_COMMIT` 可降低延遲，但要注意執行順序與執行緒池滿。
 - 多個 listener 可以嗎？→ 可以，例如快取失效 + 搜尋索引更新，彼此獨立。
 
-**地雷**
+**常見誤解**
 
 - 為了省事讓 service 互相注入，形成循環依賴。
 - 事件裡放整個 entity，listener 在交易外讀 lazy 關聯爆炸。
 
 ---
 
-### Q4. 刪快取就保證一致嗎？殘留的競態窗口
+### Q30. 刪快取就保證一致嗎？殘留的競態窗口
 
-**60 秒版**
+**重點**
 
 - 仍有窗口：讀請求 R 在寫入 W commit 前讀到舊值 → W commit 並刪快取 → R 才把舊值寫回快取。
 - 結果：快取舊到 TTL 為止（最長 5 分鐘）。
@@ -521,64 +780,64 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
   4. 讀取時 single-flight，避免大量併發補同一把 key。
 - 本專案目前只做「commit 後刪一次」，殘留窗口靠 TTL 收斂；延遲雙刪列為後續。
 
-**追問**
+**延伸討論**
 
 - 延遲雙刪的延遲怎麼選？→ 依「最慢的讀請求 + 寫請求」估計；太短沒用、太長增加刪除次數。
 - 雙刪能完全解決嗎？→ 不能保證 100%，只是把窗口縮小；要更強就得版本號或直接讀 DB。
 - 為什麼不鎖住讀取？→ 會把快取變成瓶頸，失去加速意義。
 
-**地雷**
+**常見誤解**
 
 - 說「刪快取後一定一致」。
 - 只用 TTL 卻設很長（例如 24 小時）。
 
 ---
 
-### Q5. 刪除失敗、Redis 掛掉怎麼辦？
+### Q31. 刪除失敗、Redis 掛掉怎麼辦？
 
-**60 秒版**
+**重點**
 
 - 刪除失敗：交易已 commit，回應仍應成功；記 warn／metric，靠 TTL 保底。
-- Redis 整台掛掉：讀取降級 DB（D11 已做）；寫入照常，因為失效只是 `DEL`。
+- Redis 整台掛掉：讀取降級 DB（已實作）；寫入照常，因為失效只是 `DEL`。
 - 想要更強：把「待刪 key」寫進 outbox，背景重試；或用 binlog（Canal／Debezium）訂閱變更後刪快取。
 - 取捨：快取是加速器，不該成為寫入可用性的單點。
 
-**追問**
+**延伸討論**
 
 - 為什麼不用 Redis 交易／Lua 保證刪除？→ 刪除是單一 `DEL`，不需要；重點是時機與失敗處理。
 - 重試會不會刪錯？→ key 只帶 id，重試冪等。
 - 監控什麼？→ eviction 失敗次數、cache hit ratio、DB QPS 變化。
 
-**地雷**
+**常見誤解**
 
 - Redis 掛掉就讓寫入 API 500。
 - 刪除失敗完全沒有 log／metric，線上無法發現。
 
 ---
 
-### Q6. 多實例與 local cache 有什麼不同？
+### Q32. 多實例與 local cache 有什麼不同？
 
-**60 秒版**
+**重點**
 
 - 本專案快取在 Redis：多實例共用同一份，任一個實例刪 key，全部實例都看得到。
 - 若加 local cache（Caffeine）：每個實例各有一份，刪 Redis 不會清掉別人的 local cache。
 - local cache 失效：pub/sub 廣播、版本號、或很短的 TTL；通常用「Redis 為 L2、local 為 L1 + 短 TTL」。
 - 多實例下有狀態的東西（local cache、in-memory session）都要額外設計，不能只靠單機同步。
 
-**追問**
+**延伸討論**
 
 - 兩層快取好處？→ L1 擋熱 key、降低 Redis 網路往返；代價是一致性更難。
 - 什麼資料適合 L1？→ 變動少、可容忍秒級舊值（設定檔、代碼表）。
 - 為什麼本專案不加？→ 現階段單實例，先把 Redis 一致性講清楚。
 
-**地雷**
+**常見誤解**
 
 - 多實例只清自己 JVM 的 local cache。
 - 以為 Redis 快取等於 local cache 也一致。
 
 ---
 
-## D12 實測
+### 實測數據
 
 | 項目 | 結果 |
 |---|---|
@@ -589,3 +848,182 @@ WHERE id = ? AND assignee IS NULL AND status = 'SUBMITTED'
 | 明確 rollback | `TransactionTemplate` 丟例外 → listener 不觸發、key 仍在 |
 | 機制 | `ClaimChangedEvent` + `@TransactionalEventListener(AFTER_COMMIT)` |
 | 殘留風險 | 讀寫競態窗口仍在，靠 TTL 5 分鐘收斂；延遲雙刪未做 |
+
+---
+
+## 六、SQL 效能與索引實測
+
+### Q33. 複合索引為什麼是 `(status, created_at)`？實測差多少？
+
+**重點**
+
+- 查詢是 `WHERE status = ? ORDER BY created_at DESC LIMIT 20`：**等值欄在前、排序欄在後**。
+- 5 萬筆資料（各狀態約 1 萬筆）加索引前：`type=ALL`、`Extra=Using where; Using filesort`，全表掃 5 萬列 → 排序；`EXPLAIN ANALYZE` 約 **129 ms**。
+- 加 `idx_claim_status_created_at (status, created_at)` 後：`type=ref`、`key_len=82`、`Extra=Backward index scan`，只讀 20 列就停；約 **3.49 ms（約 37 倍）**。
+- ASC 索引就能服務 `ORDER BY ... DESC`（反向掃描）；只有混合方向（`a ASC, b DESC`）才需要降序索引。
+- `(created_at)` 索引另外用於深分頁與 keyset 實驗。
+
+**延伸討論**
+
+- `key_len=82` 怎麼來：`status VARCHAR(20)` × utf8mb4 4 bytes = 80，加可變長度 2 bytes = 82 → 查詢只用到索引第一欄 `status`；`created_at` 負責排序，不在 `key_len` 內。
+- 「覆蓋索引」：查詢欄位都在索引裡就不回表；本查詢要 `claim_no` 等欄位，仍會回表（但只回 20 筆）。
+
+**常見誤解**
+
+- 以為建立索引後查詢一定快；實際要看選擇性、回表次數與 offset 大小。
+- 以為 `DESC` 排序一定要降序索引。
+
+---
+
+### Q34. `EXPLAIN` 與 `EXPLAIN ANALYZE` 要看什麼？
+
+**重點**
+
+- `EXPLAIN` 重點欄位：`type`（ALL 全表／ref 等值索引／range 範圍／index 全索引）、`possible_keys`／`key`、`key_len`、`rows`（估計）、`filtered`（估計百分比）、`Extra`。
+- `Extra` 警訊：`Using filesort`、`Using temporary`；好的訊號：`Using index`（覆蓋索引）、`Backward index scan`。
+- `EXPLAIN ANALYZE` 是實際執行：看 `actual time=A..B`、`actual rows` 與 `loops`；`rows` 落差大代表統計失真或查詢沒篩乾淨。
+- 對照「讀了多少列」與「回傳幾列」：差距大就是索引或條件沒選對。
+- 實測表的 `rows` 是估計（例如 5 萬筆實驗估計 18426、實際 10000）；可 `ANALYZE TABLE` 讓統計收斂，但最終以 `EXPLAIN ANALYZE` 為準。
+
+**常見誤解**
+
+- 只看 `EXPLAIN` 的 `rows` 就下定論。
+- 把 `type=index` 當成全表掃描（它仍是掃索引，只是掃全部索引項目）。
+
+---
+
+### Q35. 深分頁 `OFFSET` 為什麼慢？keyset 怎麼改？
+
+**重點**
+
+- `LIMIT 20 OFFSET 9900` 要先掃過並丟棄 9,900 列，成本 O(offset)。
+- 10,000 筆實測：計畫是 `Table scan` → `Sort`（排序輸入 9,920 列）→ `Limit/Offset`，約 **7.0–7.3 ms**。
+- 強制用 `idx_claim_created_at`（`FORCE INDEX`）反而更慢：掃 9,920 筆索引、每筆回表取 `claim_no`／`status`，約 **31.6 ms**——**有索引不一定比較快**，回表成本是關鍵。
+- keyset 改寫：用上一頁最後一筆的 `(created_at, id)` 當 cursor：
+
+```sql
+WHERE created_at < ?
+   OR (created_at = ? AND id < ?)
+ORDER BY created_at DESC, id DESC
+LIMIT 20
+```
+
+- 實測（cursor `created_at = 2026-12-15 03:20:04.067685`, `id = 9920`）：`Index range scan (reverse)`，只讀 **20 列**、約 **0.13 ms**（7.3 ms → 0.13 ms，約 57 倍）。
+- 代價：keyset 不能跳頁，適合「下一頁／載入更多／時間軸」；後台表格要跳頁仍得用 offset。
+- `COUNT(*)` 另一次成本：Spring Data 的 `Page` 會多發 count；可用 `Slice`（只回 `hasNext`）或快取總數。
+
+**延伸討論**
+
+- 正確 cursor 要在同一份 `ORDER BY` 下取得，例如 `SELECT created_at, id FROM claim ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET 9919`；不要自己用時間推算。用錯 cursor（比表中最舊資料還舊）會回 0 列、誤判 keyset 無效。
+- 排序一定要有唯一鍵當 tie-breaker（本專案用 `id`），否則同時間資料翻頁會重複或遺漏。
+- 本專案目前列表 API 仍用 offset 分頁（已知限制）；keyset 只在實驗中驗證。
+
+**常見誤解**
+
+- 說 `LIMIT 100000, 20` 只掃 20 列。
+- 分頁排序只看 `created_at`、沒有 tie-breaker。
+- 以為 offset 查詢慢就一定要加索引。
+
+---
+
+### Q36. 函式包住欄位（non-sargable）為什麼用不到索引？
+
+**重點**
+
+- `WHERE DATE(created_at) = CURDATE() - INTERVAL 1 DAY`：欄位被函式包住，MySQL 必須逐列計算日期，無法用索引範圍定位。
+- 改寫成對常數運算的範圍條件：`WHERE created_at >= ? AND created_at < ?`，索引才能做 range scan。
+- 10,000 筆實測（資料全在當天，所以查「昨天」才看得出差異）：
+  - `DATE(created_at) = 昨天`：`Covering index scan` 掃 **10,000 列**，約 **6.55 ms**。
+  - `created_at >= 昨天 AND created_at < 今天`：`Covering index range scan` 掃 **0 列**，約 **0.01 ms**。
+- 若資料都集中在「今天」，查「今天」時兩種寫法都會掃 10,000 列——**資料分佈會影響實驗結論**，測試要看對照組與實際分佈。
+- 隱式轉型（`VARCHAR` 欄位與數字比較）本質相同：對欄位套用了轉換函式，索引失效。
+
+**常見誤解**
+
+- 以為只要欄位有索引，`WHERE DATE(col) = ?` 就會快。
+- 不了解為什麼自己的測試「看不出範圍條件的好處」——資料全在同一天。
+
+---
+
+### Q37. 缺索引的等值查詢差多少？什麼時候該加索引？
+
+**重點**
+
+- 缺索引：`WHERE policy_no = 'POL...'` 走 `Table scan` + `Filter`，10,000 列只為回 20 列，約 **3.84 ms**。
+- 加 `idx_demo_policy_no` 後：`Index lookup` 直接讀 **20 列**，約 **0.07 ms（約 55 倍）**。
+- 但這個索引量完就刪了：目前沒有「依保單號查詢」的 API 或查詢路徑，**不為假想需求建索引**。
+- 每個索引都有成本：INSERT／UPDATE 要維護 B+ tree、佔空間與 buffer pool、讓優化器選擇更多。
+- 未來真的加 API 時，再用新的 Flyway migration（`V6__*.sql`）正式建立。
+
+**延伸討論**
+
+- InnoDB 用 B+ tree；主鍵是聚簇索引，二級索引葉節點存主鍵，查非索引欄位要回表。
+- 最左前綴：`(status, created_at)` 在沒有 `status` 條件時，`created_at` 無法單獨用於過濾或排序。
+- 選擇性（selectivity）：欄位值重複度高（如性別、狀態）只建單欄索引效益有限，常需複合索引。
+
+**常見誤解**
+
+- 以為「加索引」是免費的效能升級。
+- 以為索引選擇性不重要，反正有索引就會用。
+
+---
+
+### Q38. 慢 SQL 排查的順序是什麼？
+
+**重點**
+
+1. 用 `EXPLAIN ANALYZE` 看實際執行，不要只看估計。
+2. 比對 `actual rows` 與回傳列數；差距大就是沒篩乾淨。
+3. 先找 `type=ALL`、`Using filesort`、`Using temporary`。
+4. 看 `filtered`／選擇性是否太差，或條件是否 non-sargable。
+5. 欄位是否被函式或隱式轉型包住 → 改寫條件讓索引可用。
+6. 深分頁 → 評估 keyset。
+7. 有索引仍慢 → 看回表次數；考慮覆蓋索引或改寫查詢。
+8. 同一份資料、同一組參數重測，記錄 before／after。
+
+**常見誤解**
+
+- 只看 `EXPLAIN` 的 `rows`、不實際跑 `ANALYZE`。
+- 加了索引沒變快，就再堆更多索引。
+
+---
+
+## 七、效能實測總表
+
+| 實驗 | 寫法 | 讀取列數 | 時間 | 結論 |
+|---|---|---|---|---|
+| 複合索引前（5 萬筆） | `WHERE status=? ORDER BY created_at DESC LIMIT 20` | 50,000 + filesort | 129 ms | 全表掃描加排序 |
+| 複合索引後（5 萬筆） | 同上 + `(status, created_at)` | 20（回表） | 3.49 ms | 約 37 倍、無 filesort |
+| offset 深分頁（1 萬筆） | `LIMIT 20 OFFSET 9900` | 9,920 + 排序 | 7.3 ms | 成本 O(offset) |
+| 強制 index | 同上 + `FORCE INDEX (created_at)` | 9,920（回表） | 31.6 ms | 比全表更慢 |
+| keyset | `created_at < ? OR (= ? AND id < ?)` | 20 | 0.13 ms | 約 57 倍 |
+| 函式包欄位 | `DATE(created_at) = 昨天` | 10,000 | 6.55 ms | non-sargable |
+| 範圍條件 | `created_at >= 昨天 AND < 今天` | 0 | 0.01 ms | sargable |
+| 無索引 | `policy_no = ?` | 10,000 | 3.84 ms | 全表掃描 |
+| 有索引 | 同上 + index | 20 | 0.07 ms | 約 55 倍（量完即刪） |
+| 複合索引深頁 | `status=? ORDER BY ... OFFSET 1900` | 1,920 | 8.32 ms | 無 filesort，offset 仍貴 |
+
+---
+
+## 八、實作踩坑速查
+
+| 症狀 | 原因 | 解法 |
+|---|---|---|
+| `curl -d '{"claimantName":"王小明"}'` → `Invalid UTF-8 start byte 0xa4` | `curl.exe` 是原生程式，命令列參數被轉成 ANSI（CP950） | 用 UTF-8 檔 + `--data-binary @file` |
+| mysql CLI 中文顯示亂碼、條件查不到但不報錯 | client 字集 fallback 成 `latin1` | `--default-character-set=utf8mb4` |
+| 想確認中文欄位內容與長度 | `HEX()` 只看 bytes | 用 `LENGTH()` + `CHAR_LENGTH()`（中文 3 bytes × 字數） |
+| `ddl-auto=validate` 沒抓到 `DECIMAL(15,2)` 改 `(12,2)` | Hibernate 不驗 precision／scale／unique／index | 另寫 repository 測試（unique、scale） |
+| `saveAndFlush` 後 `findById` 拿到舊值（12345.678） | 同交易命中一級快取，沒發 SELECT | `entityManager.clear()` 後重查；把 `setScale` 放進建構子 |
+| 找不到 `com.fasterxml.jackson.databind` | Boot 4 預設 Jackson 3 | 改用 `tools.jackson.databind`；例外接 `JacksonException` |
+| 快取失效行為在測試中沒有發生 | 測試方法加了 `@Transactional`，交易不會 commit；且 Redis 不隨測試交易回滾 | 失效測試不加 `@Transactional`；`@BeforeEach` 清 `claim:v1:*` |
+| 併發測試有時多於 1 個成功 | 只同步起跑，晚讀到的執行緒看到已進版 | `CyclicBarrier` 卡在 `findById` 之後、寫入之前；測試不加 `@Transactional` |
+| `FORCE INDEX` 讓深分頁變慢 | 9,920 次隨機回表比順序掃表 + 排序貴 | 接受優化器選擇；用 keyset 解決深分頁 |
+| keyset 查詢回 0 列 | cursor 取錯（比最舊資料還舊或與排序不符） | cursor 從同一份 `ORDER BY` 的邊界列整組取得 |
+
+---
+
+## 九、專案位置速查
+
+- API、錯誤碼、快取設計與已知限制：見根目錄 [`README.md`](../README.md)。
+- 資料庫 migration：`src/main/resources/db/migration/`（V1–V5）。
+- 核心程式：`src/main/java/com/example/claim/`；測試：`src/test/java/com/example/claim/`。

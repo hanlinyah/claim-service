@@ -206,7 +206,7 @@ curl.exe http://localhost:8080/actuator/health
 - `V4__add_claim_assignee.sql`：派案 `assignee` 欄位
 - `V5__create_claim_audit.sql`：稽核表 `claim_audit`
 - **已套用的 migration 不可修改**；任何變更都要新增 `V{n}__*.sql`
-- 索引設計與 `EXPLAIN` 前後對照：見 [`docs/explain-notes.md`](docs/explain-notes.md)
+- 索引設計與 `EXPLAIN` 前後對照：見 [`docs/notes.md`](docs/notes.md) 第六節
 
 ### 查詢效能實測（Week 2 D13）
 
@@ -233,11 +233,7 @@ docker compose up -d
 ```
 claim-service/
 ├── docs/
-│   ├── explain-notes.md        # EXPLAIN 前後對照
-│   ├── tech-notes-w1.md        # W1 技術重點
-│   ├── tech-notes-w2.md        # W2 技術重點（D9 派案與鎖、D10 稽核與隔離、D11 快取、D12 失效）
-│   ├── week1-review.md         # W1 回顧
-│   └── week2-review.md         # W2 回顧、10 題自測、demo 講法
+│   └── notes.md                # 技術問答總筆記（原理、設計取捨、實測數據、踩坑速查）
 ├── http/
 │   └── create-claim.json       # UTF-8 測試 payload
 ├── src/main/java/com/example/claim/
@@ -314,8 +310,4 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 
 ## 相關文件
 
-- [`docs/explain-notes.md`](docs/explain-notes.md)：索引、慢 SQL 與 `EXPLAIN` 實測
-- [`docs/tech-notes-w1.md`](docs/tech-notes-w1.md)：Week 1 技術重點整理
-- [`docs/tech-notes-w2.md`](docs/tech-notes-w2.md)：Week 2 技術重點（派案競態、樂觀鎖、稽核與隔離、Redis 快取與失效）
-- [`docs/week1-review.md`](docs/week1-review.md)：Week 1 回顧與技術債
-- [`docs/week2-review.md`](docs/week2-review.md)：Week 2 回顧、10 題自測 Q&A、3 分鐘 demo 講法
+- [`docs/notes.md`](docs/notes.md)：技術問答總筆記（Java／Spring 基礎、狀態機與樂觀鎖、稽核與隔離、Redis 快取與失效、SQL 效能實測、踩坑速查）
