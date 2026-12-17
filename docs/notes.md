@@ -2,7 +2,7 @@
 
 > 以問答整理本專案的設計取捨、原理與實測數據，適合通勤或零碎時間閱讀。
 > 每題先自己想一遍，再對照「重點」、「延伸討論」與「常見誤解」。
-> 對應版本：`v0.2.0`（Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-15。
+> 對應版本：`v0.2.0` 基線＋W3 D15 給付冪等（Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-17。
 
 ---
 
@@ -988,7 +988,146 @@ LIMIT 20
 
 ---
 
-## 七、效能實測總表
+## 七、給付冪等與併發（W3 D15）
+
+### Q39. 給付 API 為什麼需要 `Idempotency-Key`？狀態機或樂觀鎖不夠嗎？
+
+**重點**
+
+- 冪等（idempotency）：同一個請求重送多次，**效果等於送一次**。給付是「非冪等的副作用」，逾時重試若沒有冪等鍵，可能重複付款。
+- 狀態機只能擋「已 `PAID` 再給付」，回 409；但它分不出「client 逾時重送同一個請求」和「另一個新請求」。前者應回 200 同一筆結果（重放），後者才該 409。
+- 樂觀鎖／悲觀鎖只防**同時**寫入的 lost update，對「事後重送」沒有記憶；`@Version` 衝突後 client 重試反而可能造成第二次給付。
+- 本專案：`POST /api/v1/claims/{id}/payout`，header `Idempotency-Key` 符合 `^[A-Za-z0-9_-]{1,64}$`；無 body，給付金額 = 案件理賠金額。
+- 回應 `PayoutResponse`：`payoutId`、`claimId`、`idempotencyKey`、`amount`、`payoutStatus`、`paidAt`、`claimStatus`、`claimVersion`。
+
+**延伸討論**
+
+- 同 key 重送 → 200，回**第一次寫入的** `payoutId`、`amount`、`paidAt`（不是當場重算）；不同 key → 409 `CLAIM_ALREADY_PAID`。
+- 缺 header → 400 `INVALID_REQUEST`；格式不符（空白、超過 64 字元）→ 400 `INVALID_IDEMPOTENCY_KEY`。
+- 冪等鍵由 client 產生（例如 UUID）；key 的 scope 是「同一個案件」而不是全域。
+- 若未來 request 有 body，還要比對 request hash，避免同 key 帶不同內容。
+
+**常見誤解**
+
+- 以為有 `@Version` 或 `status = PAID` 檢查就不用冪等鍵。
+- 重放時重新產生 `paidAt` 或重算金額（這樣就不是冪等）。
+
+---
+
+### Q40. 為什麼 `claim_payout` 要兩個 unique key？
+
+**重點**
+
+```sql
+UNIQUE KEY uk_claim_payout_claim (claim_id)
+UNIQUE KEY uk_claim_payout_idem  (claim_id, idempotency_key)
+```
+
+- `uk_claim_payout_claim`：一案最多一筆給付。不同 key 的第二筆由 **DB 層**擋下，不只靠 service 的先查再寫。
+- `uk_claim_payout_idem`：同案同 key 不重複寫入；用 `(claim_id, idempotency_key)` 而非全域 `idempotency_key`，因為 key 由 client 產生，不同案可能剛好用同一個 key。
+- 「先 `findByClaimId` 再 insert」是快速路徑，**有 TOCTOU 競態**：兩個交易可能同時查到沒有、同時 insert。Unique constraint 是最後防線，決定誰是贏家。
+- 交易失敗時 payout insert 與 claim 狀態更新一起 rollback，不會留下孤兒 payout。
+
+**延伸討論**
+
+- 只留 `(claim_id, idempotency_key)` 可以嗎？→ 不行：不同 key 的兩筆都符合 unique，一案可能被給付兩次。
+- 只留 `claim_id` 可以嗎？→ 可以擋重複，但 schema 說不出「哪個 key 付的」；而且同 key 重放必須查得到原 key 才能比對。
+- 是否要 FK 到 `claim`？→ 目前沒有；與稽核表不同，給付是業務資料，正式系統通常會加 FK 或由應用維護參照完整性。
+
+**常見誤解**
+
+- 只靠 service 的 `if (exists) throw`，忽略了兩個執行緒同時通過檢查。
+- 把冪等鍵當成全域唯一（跨案件共用 key 就撞）。
+
+---
+
+### Q41. 同 key 重放為什麼要回「第一次的 payout」？
+
+**重點**
+
+- 冪等要求的是「結果相同」：同 key 呼叫第二次，必須回同一個 `payoutId`、`amount`、`paidAt`、`payoutStatus`。
+- 實作：`findByClaimId` 找到既有 payout → 比對 key：
+  - 相同 → `replayOrReject` 從既有 row 組 `PayoutResponse`（claim 的 `status`／`version` 重新查）。
+  - 不同 → 丟 `ClaimAlreadyPaidException` → 409 `CLAIM_ALREADY_PAID`。
+- 重放只讀 DB，不寫任何資料、不寫稽核、不發 `ClaimChangedEvent`。
+- 給付成功時走 `ClaimService.changeStatus(APPROVED → PAID)`：同一交易內更新案件、寫一筆 `PAID` 稽核、commit 後刪快取。
+
+**延伸討論**
+
+- `paidAt` 為什麼取第一次寫入的值？→ 重放若用 `now()`，每次回應都不同，client 無法用它做對帳或判斷是否同一筆。
+- 重放時 claim 狀態再查一次？→ 回應要帶 `claimStatus`／`claimVersion`，直接讀目前值即可；給付後不應再被其他狀態轉移改變。
+- 重放會 bypass 狀態機嗎？→ 不會改狀態，只是回讀既有結果；`PAID` 本身也不能再轉去別的狀態。
+
+**常見誤解**
+
+- 重放時再跑一次 `doPayout` 靠 unique 失敗來回傳。
+- 重放也寫一筆稽核（變成同一次給付 2 筆紀錄）。
+
+---
+
+### Q42. `PayoutService` 為什麼刻意不加 `@Transactional`？
+
+**重點**
+
+- 若整個 `payout()` 是一個交易，insert 撞 unique 後 Spring／Hibernate 會把交易標成 **rollback-only**；catch 之後在同一交易內重查贏家，查不到或 commit 時丟 `UnexpectedRollbackException`。
+- 本專案：`payout()` 本身**沒有**交易；每次嘗試用 `TransactionTemplate.execute` 開一個交易，失敗就整個 rollback；catch 在交易**外**接住，再用新查詢找贏家。
+- catch 的例外：`DataIntegrityViolationException`（unique 撞鍵）、`ObjectOptimisticLockingFailureException`（樂觀鎖輸了）、`InvalidClaimStatusTransitionException`（對方已改狀態）。
+- 重查贏家：找得到 → 同 key 重放、不同 key 回 `CLAIM_ALREADY_PAID`；找不到 → 把原例外往外丟（例如尚未 `APPROVED` 回 409 `INVALID_STATUS_TRANSITION`、查無案件回 404）。
+- 交易內順序：**先 insert payout 並 `flush`**，讓 unique 最早決定贏家；再 `changeStatus(PAID)`，status 更新、稽核、事件都在同一個交易，任何一步失敗全部 rollback。
+
+**延伸討論**
+
+- 為什麼不用 `REQUIRES_NEW`？→ 需要把每次嘗試的交易邊界切開、且例外接在交易外；`TransactionTemplate` 讓範圍顯式可見，也避免 self-invocation 導致 `@Transactional` 失效。
+- catch `InvalidClaimStatusTransitionException` 的原因？→ 併發下對方交易可能已完成，自己讀到的狀態已不是 `APPROVED`；重查 payout 就能分辨是「重複請求」還是真的非法狀態。
+- 為什麼先把 `ClaimNotFoundException` 留著不 catch？→ 找不到案件不是併發落敗，直接 404 才對。
+- 這是樂觀重試還是悲觀鎖？→ 比較像「DB unique constraint + 失敗後重查」；沒有先鎖，靠資料庫約束仲裁。
+
+**常見誤解**
+
+- 把 `@Transactional` 加在 `payout()` 外層，然後 catch `DataIntegrityViolationException` 繼續用同一個交易。
+- 先改 claim 狀態再 insert payout（狀態先被改掉，才發現已給付）。
+
+---
+
+### Q43. 給付併發測試怎麼寫？同 key 與不同 key 的預期差在哪？
+
+**重點**
+
+- 兩支測試都**不加 `@Transactional`**：seed 資料要真的 commit 給其他執行緒看；重複鍵例外也不能被測試交易吞掉。
+- 起跑閘門：`CountDownLatch start = new CountDownLatch(1)`，10 個 `ExecutorService` 執行緒 `start.await()` 後同時打 `payoutService.payout(...)`；`start.countDown()` 放行。
+- 同 key 10 執行緒：全部成功，`payoutId`／`paidAt` 集合大小都是 1；DB 只有 1 筆 payout、3 筆稽核（`UNDER_REVIEW`、`APPROVED`、`PAID`）、claim `version = 3`。
+- 不同 key 10 執行緒：只有 1 個成功，其餘 9 個都是 `ClaimAlreadyPaidException`；DB 仍只有 1 筆 payout。
+- 併發測試需要 `RedisTestcontainers`：給付 commit 後會發 `ClaimChangedEvent`，cache listener 會連 Redis。
+- 測試的 lambda 若沒回傳值會被編譯成 `Runnable`，`run()` 不能拋 checked exception → `InterruptedException` 要在 lambda 內 catch 並還原 interrupt flag（有回傳值的 lambda 才是 `Callable`，可往外拋）。
+
+**延伸討論**
+
+- 為什麼不放 `CyclicBarrier` 在讀取後？→ `payout()` 是 service 對外入口，沒有 hook；改靠 DB unique constraint 仲裁，較接近真實 HTTP 併發。
+- 同 key 的競賽也會撞 unique 嗎？→ 會；落敗執行緒在 catch 後重查贏家、比對 key 相同 → 回同一筆 payout。
+- 測試 assertion 也要驗稽核筆數？→ 是，確保落敗交易沒有多寫稽核、也沒有把狀態改兩次。
+
+**常見誤解**
+
+- 只在測試裡同步起跑，卻沒驗 DB 筆數與稽核筆數。
+- 以為同 key 併發也只能有 1 個請求成功（其實全部應回 200 同結果）。
+
+---
+
+### 實測數據
+
+| 項目 | 結果 |
+|---|---|
+| 測試總數 | 59 支全綠（原 51＋整合 6＋併發 2） |
+| 序列整合測試 | `ClaimPayoutIntegrationTest`：6 支（成功＋重放、不同 key 409、缺 header 400、非法 key 400、非 APPROVED 409、未知 id 404） |
+| 併發測試 | `ClaimPayoutConcurrencyTest`：2 支 |
+| 同 key 10 執行緒 | 全部成功、`payoutId`／`paidAt` 一致；`claim_payout` 1 筆、稽核 3 筆、`version = 3` |
+| 不同 key 10 執行緒 | 1 成功、9 個 `CLAIM_ALREADY_PAID`；`claim_payout` 1 筆、稽核 3 筆、`version = 3` |
+| 時間精度 | `LocalDateTime.now().truncatedTo(ChronoUnit.MICROS)`，記憶體與 MySQL `DATETIME(6)` 一致 |
+| 已知限制 | 無真實金流／出款檔；idempotency key 無過期清理；未來若有 body 需加 request hash |
+
+---
+
+## 八、效能實測總表
 
 | 實驗 | 寫法 | 讀取列數 | 時間 | 結論 |
 |---|---|---|---|---|
@@ -1005,7 +1144,7 @@ LIMIT 20
 
 ---
 
-## 八、實作踩坑速查
+## 九、實作踩坑速查
 
 | 症狀 | 原因 | 解法 |
 |---|---|---|
@@ -1019,11 +1158,14 @@ LIMIT 20
 | 併發測試有時多於 1 個成功 | 只同步起跑，晚讀到的執行緒看到已進版 | `CyclicBarrier` 卡在 `findById` 之後、寫入之前；測試不加 `@Transactional` |
 | `FORCE INDEX` 讓深分頁變慢 | 9,920 次隨機回表比順序掃表 + 排序貴 | 接受優化器選擇；用 keyset 解決深分頁 |
 | keyset 查詢回 0 列 | cursor 取錯（比最舊資料還舊或與排序不符） | cursor 從同一份 `ORDER BY` 的邊界列整組取得 |
+| 第一次回應 `paidAt` 有 8 位小數、重放變 6 位小數 | Windows `LocalDateTime.now()` 精度到 100ns；MySQL `DATETIME(6)` 只存微秒並四捨五入 | 寫入前 `truncatedTo(ChronoUnit.MICROS)`（`Claim`、`ClaimAudit`、`ClaimPayout` 一併處理） |
+| `pool.submit(() -> { start.await(); ... })` 編譯錯誤 `Unhandled exception type InterruptedException` | 無回傳值的 lambda 目標是 `Runnable`，`run()` 不能拋 checked exception | lambda 內 try/catch `InterruptedException` 並 `Thread.currentThread().interrupt()`；或改成有回傳值的 `Callable` |
+| 給付冪等測試若加 `@Transactional`，撞 unique 後重查贏家失敗 | 交易被標 rollback-only，例外後無法在同一交易繼續 | 測試不加 `@Transactional`；service 用 `TransactionTemplate` 切交易、例外在交易外 catch |
 
 ---
 
-## 九、專案位置速查
+## 十、專案位置速查
 
 - API、錯誤碼、快取設計與已知限制：見根目錄 [`README.md`](../README.md)。
-- 資料庫 migration：`src/main/resources/db/migration/`（V1–V5）。
-- 核心程式：`src/main/java/com/example/claim/`；測試：`src/test/java/com/example/claim/`。
+- 資料庫 migration：`src/main/resources/db/migration/`（V1–V6）。
+- 核心程式：`src/main/java/com/example/claim/`（`claim`、`payout`、`cache`、`audit`、`common`）；測試：`src/test/java/com/example/claim/`。

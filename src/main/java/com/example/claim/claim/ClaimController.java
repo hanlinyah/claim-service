@@ -7,6 +7,8 @@ import com.example.claim.claim.dto.AssignClaimRequest;
 import com.example.claim.claim.dto.ChangeClaimStatusRequest;
 import com.example.claim.common.ApiResponse;
 import com.example.claim.common.PageResponse;
+import com.example.claim.payout.PayoutResponse;
+import com.example.claim.payout.PayoutService;
 
 import jakarta.validation.Valid;
 import org.springframework.http.ResponseEntity;
@@ -29,10 +31,14 @@ public class ClaimController {
 
     private final ClaimService claimService;
     private final ClaimCacheService claimCacheService;
+    private final PayoutService payoutService;
 
-    public ClaimController(ClaimService claimService, ClaimCacheService claimCacheService) {
+    public ClaimController(ClaimService claimService,
+                           ClaimCacheService claimCacheService,
+                           PayoutService payoutService) {
         this.claimService = claimService;
         this.claimCacheService = claimCacheService;
+        this.payoutService = payoutService;
     }
 
     @PostMapping
@@ -75,5 +81,14 @@ public class ClaimController {
             @Valid @RequestBody AssignClaimRequest request
     ) {
         return ApiResponse.ok(claimService.assign(id, request.assignee(),actor));
+    }
+    
+    @PostMapping("/{id}/payout")
+    public ApiResponse<PayoutResponse> payout(
+            @PathVariable Long id,
+            @RequestHeader("Idempotency-Key") String idempotencyKey,
+            @RequestHeader(value = "X-Actor", defaultValue = "system") String actor
+    ) {
+        return ApiResponse.ok(payoutService.payout(id, idempotencyKey, actor));
     }
 }

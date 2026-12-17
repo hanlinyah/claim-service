@@ -4,6 +4,8 @@ import com.example.claim.claim.ClaimAlreadyAssignedException;
 import com.example.claim.claim.ClaimNotAssignableException;
 import com.example.claim.claim.ClaimNotFoundException;
 import com.example.claim.claim.InvalidClaimStatusTransitionException;
+import com.example.claim.payout.ClaimAlreadyPaidException;
+import com.example.claim.payout.InvalidIdempotencyKeyException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -15,6 +17,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.bind.MissingRequestHeaderException;
 
 import java.util.stream.Collectors;
 
@@ -86,6 +89,26 @@ public class GlobalExceptionHandler {
         log.warn("claim not assignable: {}", ex.getMessage());
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(ApiResponse.error(ErrorCode.CLAIM_NOT_ASSIGNABLE, ex.getMessage()));
+    }
+    @ExceptionHandler(MissingRequestHeaderException.class)
+    public ResponseEntity<ApiResponse<Void>> handleMissingHeader(MissingRequestHeaderException ex) {
+        return ResponseEntity.badRequest()
+                .body(ApiResponse.error(ErrorCode.INVALID_REQUEST,
+                        "缺少必要 header: " + ex.getHeaderName()));
+    }
+
+    @ExceptionHandler(InvalidIdempotencyKeyException.class)
+    public ResponseEntity<ApiResponse<Void>> handleInvalidIdempotencyKey(InvalidIdempotencyKeyException ex) {
+        log.warn("invalid idempotency key: {}", ex.getMessage());
+        return ResponseEntity.badRequest()
+                .body(ApiResponse.error(ErrorCode.INVALID_IDEMPOTENCY_KEY, ex.getMessage()));
+    }
+
+    @ExceptionHandler(ClaimAlreadyPaidException.class)
+    public ResponseEntity<ApiResponse<Void>> handleAlreadyPaid(ClaimAlreadyPaidException ex) {
+        log.warn("claim already paid: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(ApiResponse.error(ErrorCode.CLAIM_ALREADY_PAID, ex.getMessage()));
     }
 
     @ExceptionHandler(Exception.class)

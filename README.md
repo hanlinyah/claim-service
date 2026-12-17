@@ -5,8 +5,8 @@
 以「理賠案件」為主線，逐步實作 CRUD、分頁與索引、狀態機、併發派案、稽核、Redis 快取、
 冪等給付、Docker 與 CI。每個階段都附測試與筆記，方便回顧設計決策。
 
-- 目前進度：Week 2 完成（狀態機、樂觀鎖、派案併發、稽核、Redis 快取與失效、慢 SQL）
-- 版本：`v0.2.0`（Week 2 基線）
+- 目前進度：Week 2 完成；Week 3 D15 完成（給付冪等與併發測試）
+- 版本：`v0.2.0`（Week 2 基線；Week 3 進行中）
 
 ## 技術棧
 
@@ -29,6 +29,7 @@ Client
   ▼
 ClaimController ── 只負責 HTTP 語意（201 + Location、200、錯誤交給 advice）
   ├── GET /{id} ──▶ ClaimCacheService ── cache-aside（Redis；miss 才回源）
+  ├── POST /{id}/payout ──▶ PayoutService ── 冪等鍵、TransactionTemplate、併發仲裁
   └── 其餘 ──────▶ ClaimService ──────── 交易邊界（@Transactional）、業務規則、組 DTO
                         ├── ClaimRepository ── Spring Data JPA
                         └── ClaimMapper ────── Claim → ClaimResponse
@@ -52,9 +53,10 @@ MySQL 8.4（schema 由 Flyway 管理）
 | GET | `/api/v1/claims?status=&page=&size=` | 分頁查詢 | `200` |
 | PATCH | `/api/v1/claims/{id}/status` | 變更狀態（狀態機） | `200` |
 | POST | `/api/v1/claims/{id}/assign` | 派案（樂觀鎖） | `200` |
+| POST | `/api/v1/claims/{id}/payout` | 給付（冪等，須帶 `Idempotency-Key`） | `200` |
 | GET | `/actuator/health` | 健康檢查（DB、Redis） | `200` |
 
-> `PATCH /status` 與 `POST /assign` 可帶 `X-Actor` header（預設 `system`）；動作會寫入 `claim_audit`，與業務更新同一個交易。
+> `PATCH /status`、`POST /assign`、`POST /payout` 可帶 `X-Actor` header（預設 `system`）；動作會寫入 `claim_audit`，與業務更新同一個交易。
 
 ### 回應格式
 
@@ -70,13 +72,15 @@ MySQL 8.4（schema 由 Flyway 管理）
 |---|---|---|
 | `OK` | 200 / 201 | 成功 |
 | `VALIDATION_FAILED` | 400 | Bean Validation 失敗（欄位錯誤） |
-| `INVALID_REQUEST` | 400 | JSON 格式錯誤、參數型別錯誤（例：`status=FOO`） |
+| `INVALID_REQUEST` | 400 | JSON 格式錯誤、參數型別錯誤（例：`status=FOO`）、缺少必要 header |
+| `INVALID_IDEMPOTENCY_KEY` | 400 | `Idempotency-Key` 格式不符（須為 1–64 字元英數、`-`、`_`） |
 | `CLAIM_NOT_FOUND` | 404 | 查無此 id |
 | `DUPLICATE_CLAIM_NO` | 409 | 違反唯一鍵 |
 | `INVALID_STATUS_TRANSITION` | 409 | 非法狀態轉移（例：`PAID` → `SUBMITTED`） |
 | `CONCURRENT_UPDATE` | 409 | 樂觀鎖衝突，請重讀最新資料後重試 |
 | `CLAIM_ALREADY_ASSIGNED` | 409 | 案件已派案，不可重複指派 |
 | `CLAIM_NOT_ASSIGNABLE` | 409 | 目前狀態不可派案（僅 `SUBMITTED` 可派） |
+| `CLAIM_ALREADY_PAID` | 409 | 案件已用不同 `Idempotency-Key` 給付過 |
 | `INTERNAL_ERROR` | 500 | 未預期錯誤（不洩漏 stack trace） |
 
 ### 分頁規則
@@ -111,6 +115,11 @@ curl.exe -i -X POST http://localhost:8080/api/v1/claims/1/assign \
   -H "Content-Type: application/json" \
   -H "X-Actor: supervisor-01" \
   -d '{"assignee":"adjuster-001"}'
+
+# 給付（限 APPROVED；同 key 重送回同一筆結果，不同 key 回 409 CLAIM_ALREADY_PAID）
+curl.exe -i -X POST http://localhost:8080/api/v1/claims/1/payout \
+  -H "Idempotency-Key: payout-20261217-001" \
+  -H "X-Actor: adjuster-001"
 
 # 錯誤案例：參數型別錯誤 → 400 INVALID_REQUEST
 curl.exe -i "http://localhost:8080/api/v1/claims?status=FOO"
@@ -149,6 +158,40 @@ curl.exe -s http://localhost:8080/actuator/metrics/claim.cache.requests
 docker exec claim-redis redis-cli TTL claim:v1:1
 ```
 
+## 給付冪等（Week 3 D15）
+
+`POST /api/v1/claims/{id}/payout`：無 request body，給付金額＝案件 `claimAmount`；必須帶 header `Idempotency-Key`（符合 `^[A-Za-z0-9_-]{1,64}$`）。
+
+| 情境 | 結果 |
+|---|---|
+| 首次給付（案件 `APPROVED`） | `200`；`claimStatus=PAID`、`payoutStatus=COMPLETED`、`claimVersion` 進 1；寫入 `claim_payout` 與 `PAID` 稽核 |
+| 同 key 重送 | `200`，回放第一次的 `payoutId`／`amount`／`paidAt`；不重複寫入、不重寫稽核 |
+| 不同 key 重送 | `409 CLAIM_ALREADY_PAID` |
+| 缺 header | `400 INVALID_REQUEST` |
+| key 格式不符 | `400 INVALID_IDEMPOTENCY_KEY` |
+| 案件非 `APPROVED` | `409 INVALID_STATUS_TRANSITION` |
+| 查無案件 | `404 CLAIM_NOT_FOUND` |
+
+設計重點：
+
+- 資料表 `claim_payout`：`UNIQUE uk_claim_payout_claim (claim_id)` 確保一案最多一筆給付；`UNIQUE uk_claim_payout_idem (claim_id, idempotency_key)` 防止同案同 key 重複寫入。
+- `PayoutService.payout()` **刻意不加 `@Transactional`**：用 `TransactionTemplate` 開交易寫入；撞 unique／樂觀鎖／非法轉移時在交易外 catch，再用新查詢重查贏家 → 同 key 重放、不同 key `409 CLAIM_ALREADY_PAID`。
+- 交易內**先 insert payout 並 flush**，再呼叫 `ClaimService.changeStatus(PAID)`（同一交易更新案件、寫稽核、發 `ClaimChangedEvent`）；任何一步失敗全部 rollback。
+- 時間欄位寫入前 `truncatedTo(ChronoUnit.MICROS)`，避免 Windows 100ns 精度與 MySQL `DATETIME(6)` 不一致。
+
+```json
+{
+  "payoutId": 1,
+  "claimId": 1,
+  "idempotencyKey": "payout-20261217-001",
+  "amount": 12500.50,
+  "payoutStatus": "COMPLETED",
+  "paidAt": "2026-12-17T20:40:24.647575",
+  "claimStatus": "PAID",
+  "claimVersion": 3
+}
+```
+
 ## 本機啟動
 
 前置：JDK 21、Docker Desktop（Linux containers）。
@@ -174,7 +217,7 @@ curl.exe http://localhost:8080/actuator/health
 ## 測試
 
 ```bash
-./mvnw -B verify              # 全部（51 支）
+./mvnw -B verify              # 全部（59 支）
 ./mvnw -B -Dtest=ClaimServiceTest test
 ./mvnw -B -Dtest=ClaimApiIntegrationTest#search_filtersByStatus test
 ```
@@ -195,6 +238,8 @@ curl.exe http://localhost:8080/actuator/health
   - `ClaimAuditRollbackTest`：交易 rollback（`TransactionTemplate`，刻意不加測試交易）
   - `ClaimCacheIntegrationTest`：cache hit／null sentinel／TTL／壞資料（真 MySQL + Redis）
   - `ClaimCacheInvalidationTest`：寫入後失效、409／rollback 不失效（真 MySQL + Redis）
+  - `ClaimPayoutIntegrationTest`：給付成功／同 key 重放／不同 key 409／header 與 key 驗證（MockMvc + 真 MySQL + Redis，刻意不加 `@Transactional`）
+  - `ClaimPayoutConcurrencyTest`：10 threads 併發給付（同 key 全部回同一筆；不同 key 只有 1 筆成功）
   - `ClaimServiceApplicationTests`：context 載入 + schema validate
 
 ## 資料庫
@@ -205,6 +250,7 @@ curl.exe http://localhost:8080/actuator/health
 - `V3__add_claim_version.sql`：樂觀鎖 `version` 欄位
 - `V4__add_claim_assignee.sql`：派案 `assignee` 欄位
 - `V5__create_claim_audit.sql`：稽核表 `claim_audit`
+- `V6__create_claim_payout.sql`：給付表 `claim_payout`（unique `claim_id`、unique `(claim_id, idempotency_key)`）
 - **已套用的 migration 不可修改**；任何變更都要新增 `V{n}__*.sql`
 - 索引設計與 `EXPLAIN` 前後對照：見 [`docs/notes.md`](docs/notes.md) 第六節
 
@@ -240,6 +286,7 @@ claim-service/
 │   ├── claim/                  # Claim 領域（entity、service、controller、mapper、dto）
 │   ├── cache/                  # cache-aside（ClaimCacheService）
 │   ├── audit/                  # claim_audit（entity、repository、action）
+│   ├── payout/                 # 給付（ClaimPayout、PayoutService、PayoutResponse）
 │   └── common/                 # ApiResponse、PageResponse、ErrorCode、例外處理
 ├── src/main/resources/
 │   ├── application.yml
@@ -291,6 +338,11 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 | 狀態轉移集中在一張表 | 規則可窮舉測試；新增狀態只改一處；非法轉移回 409 |
 | 不為假想查詢建索引 | 每個索引都是寫入與空間成本；先有查詢路徑再建（`policy_no` 測完即刪） |
 | 慢 SQL 以 `EXPLAIN ANALYZE` 實測為準 | 估計值可能與實際差一個量級；有索引也不一定比較快（回表成本） |
+| 給付用 `Idempotency-Key` + unique `claim_id` | 狀態機只擋「已 PAID」，分不出同請求重試與新請求；unique 由 DB 仲裁併發贏家 |
+| `PayoutService` 不加 `@Transactional`，改用 `TransactionTemplate` | duplicate key 後交易已 rollback-only，必須在交易外 catch 才能用新查詢重放贏家結果 |
+| 交易內先 insert payout 再改狀態 | 讓 unique constraint 最早決定贏家；狀態、稽核、payout 成敗一致 |
+| 同 key 重放回第一次的 `paidAt` | 冪等要求結果一致；重算時間會讓 client 無法對帳 |
+| 時間欄位 `truncatedTo(MICROS)` | Windows 100ns 與 MySQL `DATETIME(6)` 精度不同；避免第一次回應與重放不一致 |
 
 ## 已知限制與後續
 
@@ -303,6 +355,9 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 - 快取刪除失敗只記 warn 並靠 TTL，尚無 outbox／binlog 補償
 - 熱門 key 擊穿（single-flight／邏輯過期）尚未處理；列表查詢未快取
 - 尚未加入 local cache（多層快取）與多實例失效情境
+- 給付僅標記 `COMPLETED`，尚無真實金流／出款檔或沖正（退款）流程
+- `claim_payout` 的 idempotency key 永久保留、無過期清理；未來 request 若有 body 需再比對 request hash
+- 給付端目前沒有查詢 API（只能用 claim 狀態判斷是否已給付）
 - 列表查詢使用 offset 分頁，深頁面成本 O(offset)；keyset／cursor 分頁未實作（W3）
 - 無 Dockerfile、無 CI、無 OpenAPI 文件（Week 3–4）
 - `docker-compose.yml` 的密碼為練習用固定值，正式環境需外部化
@@ -310,4 +365,4 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 
 ## 相關文件
 
-- [`docs/notes.md`](docs/notes.md)：技術問答總筆記（Java／Spring 基礎、狀態機與樂觀鎖、稽核與隔離、Redis 快取與失效、SQL 效能實測、踩坑速查）
+- [`docs/notes.md`](docs/notes.md)：技術問答總筆記（Java／Spring 基礎、狀態機與樂觀鎖、稽核與隔離、Redis 快取與失效、SQL 效能實測、給付冪等與併發、踩坑速查）
