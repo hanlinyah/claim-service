@@ -2,7 +2,7 @@
 
 > 以問答整理本專案的設計取捨、原理與實測數據，適合通勤或零碎時間閱讀。
 > 每題先自己想一遍，再對照「重點」、「延伸討論」與「常見誤解」。
-> 對應版本：`v0.2.0` 基線＋W3 D15 給付冪等（Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-17。
+> 對應版本：`v0.2.0` 基線＋W3 D15 給付冪等、D16 容器化（Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-18。
 
 ---
 
@@ -1127,7 +1127,140 @@ UNIQUE KEY uk_claim_payout_idem  (claim_id, idempotency_key)
 
 ---
 
-## 八、效能實測總表
+## 八、容器化（W3 D16）
+
+### Q44. 為什麼用 multi-stage build？builder 和 runtime 差在哪？
+
+**重點**
+
+- **builder**：`maven:3.9-eclipse-temurin-21`，有 JDK 21＋Maven，負責 `mvn package` 產出 fat jar。
+- **runtime**：`eclipse-temurin:21-jre-jammy`，只有 JRE；只從 builder 複製 `target/*.jar`。
+- 最終 image **不含** Maven、JDK、原始碼、`~/.m2` 依賴快取與編譯產物，所以更小、套件更少、攻擊面更小。
+- 本專案實測 final image `claim-service:0.2.0` 約 **356 MB**；若用單一 Maven image 當執行環境，會多帶 JDK、Maven 與整個依賴快取，通常再大數百 MB。
+- `COPY --from=builder /workspace/target/*.jar /app/app.jar`：`*.jar` 不會選到 `.jar.original`。
+
+**延伸討論**
+
+- builder 的 image 不會被刪掉，仍佔本機磁碟；但它不會進 final image，也不該推到 production registry。
+- runtime 用 `eclipse-temurin:21-jre-jammy`（glibc）而非 alpine（musl），避免 native library／字型／DNS 行為差異。
+- distroless 更小、更安全，但沒有 shell 與 `useradd`，除錯較難；學習階段先選 JRE＋一般 base。
+- production 應 pin 具體版本或 digest，不要長期依賴 `21-jre-jammy` 這種 rolling tag。
+
+**常見誤解**
+
+- 以為 multi-stage 會讓「建置變快」——它主要讓**最終 image 變小**；建置時間反而可能因 cache 設計而變化。
+- 把 `COPY . .` 放在依賴下載之前，導致每次改程式都重抓依賴。
+
+---
+
+### Q45. Docker layer cache 怎麼安排？`.dockerignore` 的作用？
+
+**重點**
+
+- Dockerfile 每個指令是一層；某層內容變了，**它與後面所有層**都要重建。
+- 本專案順序：
+
+```dockerfile
+COPY pom.xml ./
+RUN mvn -B -ntp dependency:go-offline
+COPY src ./src
+RUN mvn -B -ntp -DskipTests package
+```
+
+- `pom.xml` 很少變 → 依賴層可重用；只改 `src` 時只重跑 `package`。
+- 實測：第一次 build **789.8 秒**（image pull 約 246＋112 秒、`go-offline` 509.7 秒）；只改 `src` 後 `package` 層 **5.8 秒**。
+- `.dockerignore` 排除 `target/`、`.git/`、IDE 設定、`docs/`、`http/` 等，build context 只有 **116.98 kB**，上傳與掃描都更快。
+- `target/` 一定要排除：本機已編譯的 class／jar 不該蓋掉容器內重新編譯的結果。
+
+**延伸討論**
+
+- `dependency:go-offline` 會先抓依賴與 plugin，但不保證 100% 完整；若 builder 階段找不到 artifact，可改成先跑一次完整 `package` 或使用 BuildKit cache mount（`--mount=type=cache,target=/root/.m2`）。
+- 為什麼不用 wrapper？→ builder 用官方 Maven image 最簡單；若堅持 wrapper，需先複製 `.mvn/`、`mvnw`，且 base 要自己裝 Maven。
+- 層數不是越少越好：可讀性與 cache 命中率更重要。
+
+**常見誤解**
+
+- 把所有東西 `COPY . .` 後才 `mvn package`，失去依賴 cache。
+- 以為 `.dockerignore` 只影響速度，不影響正確性（它也會避免把本機 `target/`、密鑰檔帶進 image）。
+
+---
+
+### Q46. 為什麼容器要用 non-root？怎麼驗證？
+
+**重點**
+
+- 預設容器使用者是 root；應用被 RCE 或依賴漏洞利用時，root 可寫入整個容器檔案系統、安裝工具、嘗試橫向移動。
+- Dockerfile 建立系統使用者並切換：
+
+```dockerfile
+RUN groupadd --system --gid 1001 app \
+ && useradd --system --uid 1001 --gid app --no-create-home --shell /usr/sbin/nologin app
+
+COPY --from=builder --chown=app:app /workspace/target/*.jar /app/app.jar
+USER app
+```
+
+- `--chown=app:app` 讓 jar 可讀；`USER app` 之後的指令與啟動程序都以 uid 1001 執行。
+- 驗證：`docker exec claim-app id` → `uid=1001(app) gid=1001(app) groups=1001(app)`。
+- Kubernetes 可再加 `securityContext.runAsNonRoot: true`、`allowPrivilegeEscalation: false`、`readOnlyRootFilesystem: true`。
+
+**延伸討論**
+
+- non-root 能防容器逃逸嗎？→ 不能保證；它降低「容器內被利用後的影響」，逃逸要靠 runtime／kernel 修補與其他隔離。
+- 為什麼用固定 uid 1001？→ 方便 volume 權限與 Kubernetes `runAsUser` 對齊；隨機 uid 會讓共享檔案權限難處理。
+- Spring Boot 需要寫入哪些路徑？→ 預設 temp dir（`/tmp`）；若要 `readOnlyRootFilesystem`，需另外掛 writable volume 給 temp／log。
+
+**常見誤解**
+
+- 只寫 `USER app` 但沒有建立使用者（image 建不起來）。
+- 以為 non-root 就等於「容器安全」——還有 image 掃描、最小基底、唯讀檔案系統、網路政策。
+
+---
+
+### Q47. JRE 與 JDK 差在哪？容器內怎麼連宿主機的 MySQL／Redis？
+
+**重點**
+
+- JDK＝JRE＋編譯器（`javac`）＋`jshell`＋診斷工具；JRE 只有執行期（JVM＋核心 class library）。
+- Spring Boot fat jar 只需要 `java -jar`，所以 runtime 用 JRE 就夠；編譯留給 builder。
+- D16 是單一 app 容器，MySQL／Redis 仍由宿主機的 Compose 提供；用 Docker Desktop 的 `host.docker.internal` 連線：
+
+```bash
+-e DB_URL='jdbc:mysql://host.docker.internal:3306/claim?...'
+-e REDIS_HOST=host.docker.internal
+```
+
+- 覆寫 `DB_URL` 時要保留原本的 query string（`serverTimezone`、`characterEncoding`、`allowPublicKeyRetrieval`），否則時間與編碼行為會變。
+- D17 會把 app 放進同一個 Compose network，屆時改用 service name（`mysql`、`redis`）與 `depends_on: condition: service_healthy`。
+
+**延伸討論**
+
+- 為什麼不用 `localhost`？→ 容器內的 `localhost` 是容器自己，不是宿主機。
+- Linux 上沒有 `host.docker.internal`（Docker Desktop 才有）；原生 Linux 需用 `--add-host=host.docker.internal:host-gateway` 或 host 網路。
+- image 內需要 `curl` 做 healthcheck 嗎？→ 不一定要；D17 可用 Spring Actuator 的 health endpoint，或加裝最小工具，但要權衡 image 大小。
+
+**常見誤解**
+
+- 在容器內用 `localhost:3306` 連宿主機 MySQL。
+- 以為 JRE image 不能跑 Spring Boot（只要不編譯就可以）。
+
+---
+
+### 實測數據
+
+| 項目 | 結果 |
+|---|---|
+| 第一次 build | 789.8 秒（base image pull 約 246＋112 秒、`dependency:go-offline` 509.7 秒） |
+| 只改 `src` 後重建 | `package` 層 5.8 秒（依賴層 cache 命中） |
+| build context | 116.98 kB（`.dockerignore` 生效） |
+| final image | `claim-service:0.2.0`，約 356 MB |
+| 啟動驗證 | `/actuator/health` 全部 `UP`（MySQL、Redis 7.4.12） |
+| 非 root | `docker exec claim-app id` → `uid=1001(app) gid=1001(app)` |
+| 已知限制 | 單容器手動 `docker run`；app 尚未進 Compose、無 JVM 記憶體旗標與 graceful shutdown（D17） |
+
+---
+
+## 九、效能實測總表
 
 | 實驗 | 寫法 | 讀取列數 | 時間 | 結論 |
 |---|---|---|---|---|
@@ -1144,7 +1277,7 @@ UNIQUE KEY uk_claim_payout_idem  (claim_id, idempotency_key)
 
 ---
 
-## 九、實作踩坑速查
+## 十、實作踩坑速查
 
 | 症狀 | 原因 | 解法 |
 |---|---|---|
@@ -1161,11 +1294,13 @@ UNIQUE KEY uk_claim_payout_idem  (claim_id, idempotency_key)
 | 第一次回應 `paidAt` 有 8 位小數、重放變 6 位小數 | Windows `LocalDateTime.now()` 精度到 100ns；MySQL `DATETIME(6)` 只存微秒並四捨五入 | 寫入前 `truncatedTo(ChronoUnit.MICROS)`（`Claim`、`ClaimAudit`、`ClaimPayout` 一併處理） |
 | `pool.submit(() -> { start.await(); ... })` 編譯錯誤 `Unhandled exception type InterruptedException` | 無回傳值的 lambda 目標是 `Runnable`，`run()` 不能拋 checked exception | lambda 內 try/catch `InterruptedException` 並 `Thread.currentThread().interrupt()`；或改成有回傳值的 `Callable` |
 | 給付冪等測試若加 `@Transactional`，撞 unique 後重查贏家失敗 | 交易被標 rollback-only，例外後無法在同一交易繼續 | 測試不加 `@Transactional`；service 用 `TransactionTemplate` 切交易、例外在交易外 catch |
+| 第一次 `docker build` 超過 10 分鐘，像卡住 | 下載 base image（Maven 246s、JRE 112s）＋`dependency:go-offline`（510s） | 屬正常；第二次只改 `src` 時依賴層命中，`package` 5.8s |
 
 ---
 
-## 十、專案位置速查
+## 十一、專案位置速查
 
-- API、錯誤碼、快取設計與已知限制：見根目錄 [`README.md`](../README.md)。
+- API、錯誤碼、快取設計、Docker 與已知限制：見根目錄 [`README.md`](../README.md)。
 - 資料庫 migration：`src/main/resources/db/migration/`（V1–V6）。
 - 核心程式：`src/main/java/com/example/claim/`（`claim`、`payout`、`cache`、`audit`、`common`）；測試：`src/test/java/com/example/claim/`。
+- 容器：`Dockerfile`（multi-stage）、`.dockerignore`、`docker-compose.yml`。

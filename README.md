@@ -5,7 +5,7 @@
 以「理賠案件」為主線，逐步實作 CRUD、分頁與索引、狀態機、併發派案、稽核、Redis 快取、
 冪等給付、Docker 與 CI。每個階段都附測試與筆記，方便回顧設計決策。
 
-- 目前進度：Week 2 完成；Week 3 D15 完成（給付冪等與併發測試）
+- 目前進度：Week 3 D15–D16 完成（給付冪等與併發、multi-stage Dockerfile＋non-root）
 - 版本：`v0.2.0`（Week 2 基線；Week 3 進行中）
 
 ## 技術棧
@@ -192,6 +192,39 @@ docker exec claim-redis redis-cli TTL claim:v1:1
 }
 ```
 
+## Docker（Week 3 D16）
+
+multi-stage build：builder 用 `maven:3.9-eclipse-temurin-21` 編譯，runtime 用 `eclipse-temurin:21-jre-jammy` 只帶 JRE；`.dockerignore` 排除 `target/`、`.git/`、IDE 與文件。
+
+| 項目 | 設計 |
+|---|---|
+| builder | `COPY pom.xml` → `dependency:go-offline` → `COPY src` → `package -DskipTests` |
+| runtime | JRE 21（jammy）；`USER app`（uid/gid 1001、nologin） |
+| 啟動 | `ENTRYPOINT ["java", "-jar", "/app/app.jar"]`、`EXPOSE 8080` |
+| 實測 | image 約 356 MB；第一次 build 789.8s；只改 `src` 後 `package` 層 5.8s |
+
+```bash
+# build image
+docker build -t claim-service:0.2.0 .
+
+# 準備 MySQL／Redis（D17 會把 app 也放進 Compose）
+docker compose up -d
+
+# 單容器啟動：連宿主機已曝露的 3306／6379
+docker run -d --name claim-app -p 8080:8080 \
+  -e DB_URL='jdbc:mysql://host.docker.internal:3306/claim?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Taipei&characterEncoding=UTF-8' \
+  -e REDIS_HOST=host.docker.internal \
+  claim-service:0.2.0
+
+curl.exe http://localhost:8080/actuator/health
+docker exec claim-app id      # uid=1001(app) gid=1001(app)
+docker images claim-service
+```
+
+- 覆寫 `DB_URL` 時要保留原本的 query string（`serverTimezone`、`characterEncoding`、`allowPublicKeyRetrieval`）。
+- 容器內的 `localhost` 是容器自己；連宿主機要用 `host.docker.internal`（Docker Desktop）。
+- D17 會把 app 納入 Compose，改用 service name（`mysql`、`redis`）與 healthcheck 條件。
+
 ## 本機啟動
 
 前置：JDK 21、Docker Desktop（Linux containers）。
@@ -293,6 +326,8 @@ claim-service/
 │   └── db/migration/           # Flyway
 ├── src/test/java/com/example/claim/
 │   └── support/                # MySqlTestcontainers、RedisTestcontainers
+├── Dockerfile                  # multi-stage（Maven builder + JRE runtime、non-root）
+├── .dockerignore
 ├── docker-compose.yml
 └── pom.xml
 ```
@@ -343,6 +378,10 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 | 交易內先 insert payout 再改狀態 | 讓 unique constraint 最早決定贏家；狀態、稽核、payout 成敗一致 |
 | 同 key 重放回第一次的 `paidAt` | 冪等要求結果一致；重算時間會讓 client 無法對帳 |
 | 時間欄位 `truncatedTo(MICROS)` | Windows 100ns 與 MySQL `DATETIME(6)` 精度不同；避免第一次回應與重放不一致 |
+| multi-stage build（Maven builder + JRE runtime） | 最終 image 不含 JDK／Maven／原始碼／依賴快取，約 356 MB、攻擊面更小 |
+| 先 `COPY pom.xml` 再 `COPY src` | 依賴層可重用；只改程式時 `package` 5.8s，不用重抓依賴 |
+| 容器以 non-root（uid 1001）執行 | 降低應用被利用後的影響；`docker exec claim-app id` 可驗證 |
+| D16 單容器用 `host.docker.internal` 連 DB／Redis | 連宿主機 Compose 曝露的 port；D17 改 service name 與 healthcheck |
 
 ## 已知限制與後續
 
@@ -359,10 +398,12 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 - `claim_payout` 的 idempotency key 永久保留、無過期清理；未來 request 若有 body 需再比對 request hash
 - 給付端目前沒有查詢 API（只能用 claim 狀態判斷是否已給付）
 - 列表查詢使用 offset 分頁，深頁面成本 O(offset)；keyset／cursor 分頁未實作（W3）
-- 無 Dockerfile、無 CI、無 OpenAPI 文件（Week 3–4）
+- 無 CI／CD、無 OpenAPI 文件（D18／Week 4）
+- app 尚未進 Compose，無 JVM 記憶體旗標、graceful shutdown 與 healthcheck（D17）
+- image 基底使用 rolling tag（未 pin digest），正式環境應鎖定版本
 - `docker-compose.yml` 的密碼為練習用固定值，正式環境需外部化
 - `/actuator/health` 目前 `show-details: always`，正式環境應關閉
 
 ## 相關文件
 
-- [`docs/notes.md`](docs/notes.md)：技術問答總筆記（Java／Spring 基礎、狀態機與樂觀鎖、稽核與隔離、Redis 快取與失效、SQL 效能實測、給付冪等與併發、踩坑速查）
+- [`docs/notes.md`](docs/notes.md)：技術問答總筆記（Java／Spring 基礎、狀態機與樂觀鎖、稽核與隔離、Redis 快取與失效、SQL 效能實測、給付冪等與併發、容器化、踩坑速查）

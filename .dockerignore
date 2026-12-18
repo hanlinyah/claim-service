@@ -1,0 +1,17 @@
+target/
+.git/
+.gitignore
+.gitattributes
+.settings/
+.project
+.classpath
+.idea/
+*.iml
+.vscode/
+docs/
+http/
+HELP.md
+README.md
+docker-compose.yml
+Dockerfile
+.dockerignore
