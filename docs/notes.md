@@ -2,7 +2,7 @@
 
 > 以問答整理本專案的設計取捨、原理與實測數據，適合通勤或零碎時間閱讀。
 > 每題先自己想一遍，再對照「重點」、「延伸討論」與「常見誤解」。
-> 對應版本：`v0.2.0` 基線＋W3 D15 給付冪等、D16 容器化（Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-18。
+> 對應版本：`v0.2.0` 基線＋W3 D15 給付冪等、D16 容器化、D17 Compose 全棧（Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-19。
 
 ---
 
@@ -1260,7 +1260,125 @@ USER app
 
 ---
 
-## 九、效能實測總表
+## 九、Compose 全棧與容器啟動（W3 D17）
+
+### Q48. Compose 裡為什麼用 `mysql`／`redis` 而不是 `localhost`？12-factor 體現在哪？
+
+**重點**
+
+- Compose 會建立 default network，**service name 就是 DNS**：app 內用 `mysql:3306`、`redis:6379`；`localhost` 在容器裡是容器自己。
+- D16 單容器才需要 `host.docker.internal` 連宿主機；D17 app 進同一網路後改用 service name，不再依賴宿主機連接埠。
+- 設定外部化（12-factor 的 config）：`DB_URL`、`DB_USERNAME`、`DB_PASSWORD`、`REDIS_HOST`、`REDIS_PORT`、`JAVA_TOOL_OPTIONS` 都由環境變數注入，image 不因環境不同而重 build。
+- 同一份 image 可在本機 Compose、CI、正式環境執行（dev/prod parity）；logs 走 stdout（`docker logs`）、port 由容器綁定（8080）、行程可隨時停止／重啟（disposability）。
+- `depends_on` + `condition: service_healthy` 只保證**啟動順序**：MySQL／Redis healthy 後才啟動 app；啟動後依賴掛掉，Compose 不會因此重啟 app。
+- `restart: unless-stopped` 只處理「行程結束」，不處理「healthcheck 變 unhealthy」。
+
+**延伸討論**
+
+- 為什麼 MySQL／Redis 還把 3306／6379 曝露到宿主機？→ 方便本機 CLI／GUI 連線；正式環境不需要對外，應移除 `ports`。
+- `depends_on` 能取代應用層重試嗎？→ 不能；正式環境仍要處理連線池初始化失敗、DB failover。
+- 12-factor 的 admin process？→ Actuator 的 health／metrics 端點就是維運入口；D19 會再加 Prometheus。
+
+**常見誤解**
+
+- 在 app 容器內用 `localhost:3306` 連 MySQL。
+- 以為 `depends_on` 會持續監控依賴，依賴死掉 app 會自動重啟。
+
+---
+
+### Q49. healthcheck 為什麼用 readiness？liveness 和 readiness 差在哪？
+
+**重點**
+
+- **liveness**：行程還活著嗎？只看 `livenessState`，**不包含 DB／Redis**。若把外部依賴放進 liveness，DB 短暫抖動會讓 orchestrator 不斷重啟容器，反而更糟。
+- **readiness**：可以接流量了嗎？本專案包含 `readinessState` 與 `db`；DB 不可用時回 503，負載平衡器停止送流量。
+- Redis **刻意不列入 readiness**：快取是加速器，掛掉時讀取會降級查 DB；若列入，Redis 故障會讓整個服務被判定不可用。
+- `/actuator/health`（整體）仍會顯示 db、redis、diskSpace 等所有 indicator，方便除錯。
+- Compose healthcheck 用 `curl -fsS http://localhost:8080/actuator/health/readiness`：`-f` 讓 HTTP 503 變成非 0；`start_period: 30s` 給 Boot 啟動（實測 8.3 秒）與 DB 連線緩衝。
+- Compose 的 healthcheck **只標記狀態**：`depends_on` 在啟動時使用它；容器變 unhealthy 不會自動重啟（Kubernetes 的 readiness probe 會影響 Service endpoints，liveness probe 才會重啟）。
+
+**延伸討論**
+
+- 為什麼 readiness 要含 DB、liveness 不含？→ DB 是服務能否處理請求的必要條件；但它掛掉時重啟 app 也修不好，只會延長故障。
+- 健康檢查要多快？→ 本專案 interval 10s、timeout 3s、retries 12；太頻繁會增加負擔，太慢則故障偵測延遲。
+- Spring Boot 在 Kubernetes 會自動啟用 probes；本專案是 Compose，所以明確設 `management.endpoint.health.probes.enabled=true`。
+
+**常見誤解**
+
+- 把 DB／Redis 放進 liveness，造成依賴故障時容器被重啟風暴。
+- 以為 Compose 的 `healthy` 會自動重啟 unhealthy 容器。
+
+---
+
+### Q50. 容器裡的 JVM 記憶體怎麼算？`MaxRAMPercentage` 與 `mem_limit`
+
+**重點**
+
+- Compose `mem_limit: 512m` 設定 cgroup 記憶體上限；JVM 預設 `UseContainerSupport=true`，會讀 cgroup 而不是宿主機總記憶體。
+- `JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75"` → 最大 heap 約 **384 MiB**（512 × 75%）；其餘 25% 留給 metaspace、code cache、thread stack、direct buffer、GC 等。
+- 實測：`MaxHeapSize = 402653184` bytes（384 MiB）、`UseContainerSupport = true`；`docker stats` 顯示 309.4 MiB / 512 MiB（60.43%）、PIDS 34。
+- 用百分比而非固定 `-Xmx`：容器 limit 調整時 heap 跟著縮放，image 與設定不用改。
+- `-XX:+ExitOnOutOfMemoryError`：heap OOM 時直接結束行程，由 `restart: unless-stopped` 重啟；要和「容器被 cgroup OOMKilled」分開看（後者是整體記憶體超限，JVM 來不及處理）。
+- 驗證 cgroup 上限：`docker exec claim-app sh -c 'cat /sys/fs/cgroup/memory.max'` → `536870912`。
+
+**延伸討論**
+
+- 75% 一定安全嗎？→ 執行緒多、direct buffer 多、或 native library 多時要調低；先用負載測試觀察 RSS 與 GC。
+- 為什麼不用 `-Xmx512m`？→ 容器還有非 heap 記憶體，直接吃滿 limit 容易 OOMKilled。
+- `JAVA_TOOL_OPTIONS` 與 `JAVA_OPTS` 差在哪？→ 前者 JVM 自動讀取（log 會印 `Picked up ...`），後者需 entrypoint 自己展開；exec-form entrypoint 用前者最簡單。
+
+**常見誤解**
+
+- 只設 `-Xmx` 卻沒設容器 limit，JVM 仍以宿主機記憶體估算。
+- 把 Java heap OOM 與容器 OOMKilled 當成同一件事。
+
+---
+
+### Q51. Graceful shutdown 怎麼運作？為什麼 grace period 要比較長？
+
+**重點**
+
+- exec-form `ENTRYPOINT ["java", "-jar", ...]` 讓 Java 是 **PID 1**，`docker stop` 的 SIGTERM 直接送到 JVM。
+- Spring 設定：`server.shutdown=graceful`、`spring.lifecycle.timeout-per-shutdown-phase=25s`；收到 SIGTERM 後停止接受新請求、等待進行中請求完成（最多 25s），再關閉 DataSource／連線池。
+- Compose `stop_grace_period: 30s` 必須**大於**應用層 25s，讓 Spring 有時間收尾；Docker 預設只等 10 秒就 SIGKILL。
+- `docker compose stop app` 會套用 service 的 `stop_grace_period`；`docker stop` 預設 10 秒，需加 `-t 30`。
+- 實測 log：
+  - `Commencing graceful shutdown. Waiting for active requests to complete`
+  - `Graceful shutdown complete`
+  - 接著 JPA `EntityManagerFactory` 關閉、Hikari `Shutdown completed`
+- 若使用 shell form（`sh -c "java -jar ..."`），SIGTERM 可能只送到 shell，Java 收不到；要用 `exec java ...` 或維持 exec form。
+
+**延伸討論**
+
+- 有進行中請求時會怎樣？→ Tomcat 停止接收新請求，等待既有請求完成；超過 timeout 才強制關閉。
+- 正式環境還要注意什麼？→ 負載平衡器的 deregistration delay 要大於 graceful timeout，否則流量還沒移走，pod 就被關了。
+- `restart: unless-stopped` 與 graceful shutdown 的關係？→ 手動 stop 不會重啟；非預期結束才依 policy 重啟。
+
+**常見誤解**
+
+- 只設 `server.shutdown=graceful`，卻讓 Docker 10 秒就 SIGKILL。
+- 用 shell form entrypoint，還以為 SIGTERM 會傳到 Java。
+
+---
+
+### 實測數據
+
+| 項目 | 結果 |
+|---|---|
+| Compose 啟動 | `claim-mysql`、`claim-redis` healthy；`claim-app` healthy |
+| `/actuator/health` | 全部 `UP`（db、redis 7.4.12、diskSpace、liveness/readiness） |
+| `/actuator/health/liveness` | `{"status":"UP"}`（只有 livenessState） |
+| `/actuator/health/readiness` | `db`＋`readinessState` 都是 `UP`（redis 不在 group 內） |
+| 記憶體 | 309.4 MiB / 512 MiB（60.43%）、PIDS 34 |
+| Heap | `MaxHeapSize=402653184`（384 MiB）、`UseContainerSupport=true` |
+| 啟動時間 | `Started ClaimServiceApplication in 8.259 seconds` |
+| Graceful shutdown | 03:14:30.679 commence、.682 complete；JPA／Hikari 依序關閉 |
+| 重啟 | `docker compose start app` 後 readiness 回 `UP` |
+| 已知限制 | Compose healthcheck 不會自動重啟 unhealthy 容器；正式環境交給 orchestrator |
+
+---
+
+## 十、效能實測總表
 
 | 實驗 | 寫法 | 讀取列數 | 時間 | 結論 |
 |---|---|---|---|---|
@@ -1277,7 +1395,7 @@ USER app
 
 ---
 
-## 十、實作踩坑速查
+## 十一、實作踩坑速查
 
 | 症狀 | 原因 | 解法 |
 |---|---|---|
@@ -1295,12 +1413,13 @@ USER app
 | `pool.submit(() -> { start.await(); ... })` 編譯錯誤 `Unhandled exception type InterruptedException` | 無回傳值的 lambda 目標是 `Runnable`，`run()` 不能拋 checked exception | lambda 內 try/catch `InterruptedException` 並 `Thread.currentThread().interrupt()`；或改成有回傳值的 `Callable` |
 | 給付冪等測試若加 `@Transactional`，撞 unique 後重查贏家失敗 | 交易被標 rollback-only，例外後無法在同一交易繼續 | 測試不加 `@Transactional`；service 用 `TransactionTemplate` 切交易、例外在交易外 catch |
 | 第一次 `docker build` 超過 10 分鐘，像卡住 | 下載 base image（Maven 246s、JRE 112s）＋`dependency:go-offline`（510s） | 屬正常；第二次只改 `src` 時依賴層命中，`package` 5.8s |
+| `docker exec claim-app cat /sys/fs/cgroup/memory.max` 變成 `C:/Program Files/Git/...` | Git Bash（MSYS2）把以 `/` 開頭的參數轉成 Windows 路徑 | `docker exec claim-app sh -c 'cat /sys/fs/cgroup/memory.max'`，或 `MSYS_NO_PATHCONV=1`，或路徑前加 `//` |
 
 ---
 
-## 十一、專案位置速查
+## 十二、專案位置速查
 
 - API、錯誤碼、快取設計、Docker 與已知限制：見根目錄 [`README.md`](../README.md)。
 - 資料庫 migration：`src/main/resources/db/migration/`（V1–V6）。
 - 核心程式：`src/main/java/com/example/claim/`（`claim`、`payout`、`cache`、`audit`、`common`）；測試：`src/test/java/com/example/claim/`。
-- 容器：`Dockerfile`（multi-stage）、`.dockerignore`、`docker-compose.yml`。
+- 容器：`Dockerfile`（multi-stage）、`.dockerignore`、`docker-compose.yml`（app＋MySQL＋Redis、healthcheck、probes）。

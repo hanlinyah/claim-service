@@ -5,7 +5,7 @@
 以「理賠案件」為主線，逐步實作 CRUD、分頁與索引、狀態機、併發派案、稽核、Redis 快取、
 冪等給付、Docker 與 CI。每個階段都附測試與筆記，方便回顧設計決策。
 
-- 目前進度：Week 3 D15–D16 完成（給付冪等與併發、multi-stage Dockerfile＋non-root）
+- 目前進度：Week 3 D15–D17 完成（給付冪等與併發、multi-stage Dockerfile、Compose 全棧與 healthcheck）
 - 版本：`v0.2.0`（Week 2 基線；Week 3 進行中）
 
 ## 技術棧
@@ -18,8 +18,8 @@
 | 快取 | Redis 7.4（Docker；cache-aside，D11 啟用） |
 | Schema 管理 | Flyway（`ddl-auto=validate`） |
 | 測試 | JUnit 5、AssertJ、Mockito、Testcontainers 2.0.5 |
-| 建置 | Maven 3.9（Wrapper） |
-| 環境 | Windows 11 + Git Bash + Eclipse 4.41（Spring Tools 4） |
+| 建置 | Maven 3.10.3（Wrapper 3.10.2） |
+| 環境 | Windows 11 + Git Bash + Eclipse 4.42.0（Spring Tools 5.5.0） |
 
 ## 架構
 
@@ -55,6 +55,8 @@ MySQL 8.4（schema 由 Flyway 管理）
 | POST | `/api/v1/claims/{id}/assign` | 派案（樂觀鎖） | `200` |
 | POST | `/api/v1/claims/{id}/payout` | 給付（冪等，須帶 `Idempotency-Key`） | `200` |
 | GET | `/actuator/health` | 健康檢查（DB、Redis） | `200` |
+| GET | `/actuator/health/liveness` | 存活探針（只看 `livenessState`） | `200` |
+| GET | `/actuator/health/readiness` | 就緒探針（`readinessState`＋DB） | `200` |
 
 > `PATCH /status`、`POST /assign`、`POST /payout` 可帶 `X-Actor` header（預設 `system`）；動作會寫入 `claim_audit`，與業務更新同一個交易。
 
@@ -192,50 +194,55 @@ docker exec claim-redis redis-cli TTL claim:v1:1
 }
 ```
 
-## Docker（Week 3 D16）
+## Docker 與 Compose（Week 3 D16–D17）
 
 multi-stage build：builder 用 `maven:3.9-eclipse-temurin-21` 編譯，runtime 用 `eclipse-temurin:21-jre-jammy` 只帶 JRE；`.dockerignore` 排除 `target/`、`.git/`、IDE 與文件。
 
 | 項目 | 設計 |
 |---|---|
 | builder | `COPY pom.xml` → `dependency:go-offline` → `COPY src` → `package -DskipTests` |
-| runtime | JRE 21（jammy）；`USER app`（uid/gid 1001、nologin） |
-| 啟動 | `ENTRYPOINT ["java", "-jar", "/app/app.jar"]`、`EXPOSE 8080` |
-| 實測 | image 約 356 MB；第一次 build 789.8s；只改 `src` 後 `package` 層 5.8s |
+| runtime | JRE 21（jammy）＋`curl`（healthcheck 用）；`USER app`（uid/gid 1001、nologin） |
+| 啟動 | exec form `ENTRYPOINT ["java", "-jar", "/app/app.jar"]`（Java 是 PID 1，收得到 SIGTERM） |
+| app service | `depends_on` MySQL／Redis `service_healthy`；`mem_limit: 512m`；`JAVA_TOOL_OPTIONS=-XX:MaxRAMPercentage=75` |
+| probes | liveness 只看 `livenessState`；readiness 含 `readinessState`＋`db`（Redis 不列入） |
+| shutdown | `server.shutdown=graceful`（25s）＋Compose `stop_grace_period: 30s` |
+| 實測 | image 約 356 MB；heap 上限 384 MiB；啟動 8.3s；記憶體 309.4 MiB / 512 MiB |
 
 ```bash
-# build image
-docker build -t claim-service:0.2.0 .
-
-# 準備 MySQL／Redis（D17 會把 app 也放進 Compose）
-docker compose up -d
-
-# 單容器啟動：連宿主機已曝露的 3306／6379
-docker run -d --name claim-app -p 8080:8080 \
-  -e DB_URL='jdbc:mysql://host.docker.internal:3306/claim?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Taipei&characterEncoding=UTF-8' \
-  -e REDIS_HOST=host.docker.internal \
-  claim-service:0.2.0
+# 全棧啟動（app + MySQL + Redis）
+docker compose up -d --build
+docker compose ps
 
 curl.exe http://localhost:8080/actuator/health
-docker exec claim-app id      # uid=1001(app) gid=1001(app)
-docker images claim-service
+curl.exe http://localhost:8080/actuator/health/liveness
+curl.exe http://localhost:8080/actuator/health/readiness
+
+# 驗 graceful shutdown（會看到 Commencing / Graceful shutdown complete）
+docker compose stop app
+docker compose logs --tail 20 app
+docker compose start app
 ```
 
-- 覆寫 `DB_URL` 時要保留原本的 query string（`serverTimezone`、`characterEncoding`、`allowPublicKeyRetrieval`）。
-- 容器內的 `localhost` 是容器自己；連宿主機要用 `host.docker.internal`（Docker Desktop）。
-- D17 會把 app 納入 Compose，改用 service name（`mysql`、`redis`）與 healthcheck 條件。
+- app 內用 service name `mysql:3306`、`redis:6379`；容器內的 `localhost` 是容器自己。
+- `mem_limit: 512m` ＋ `MaxRAMPercentage=75` → 最大 heap 約 384 MiB，其餘留給 metaspace、執行緒與 native。
+- readiness 用於 healthcheck：DB 不可用時回 503；Redis 掛掉只降級查 DB，不算 not ready。
+- Compose 的 healthcheck 只標記狀態，不會自動重啟 unhealthy 容器；正式環境由 orchestrator 的 probes 處理。
+- D16 單容器階段曾用 `host.docker.internal` 連宿主機；D17 已改為 Compose service name。
 
 ## 本機啟動
 
 前置：JDK 21、Docker Desktop（Linux containers）。
 
 ```bash
-docker compose up -d          # MySQL 3306、Redis 6379
+# 只起 MySQL／Redis，app 用本機 Maven 跑
+docker compose up -d mysql redis
 ./mvnw spring-boot:run        # Git Bash
 # PowerShell: .\mvnw.cmd spring-boot:run
 
 curl.exe http://localhost:8080/actuator/health
 ```
+
+> 若要跑容器版全棧，改用 `docker compose up -d --build`，此時不要再啟動本機 app（8080 會衝突）。
 
 環境變數（都有預設值，不設也能跑）：
 
@@ -381,7 +388,13 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 | multi-stage build（Maven builder + JRE runtime） | 最終 image 不含 JDK／Maven／原始碼／依賴快取，約 356 MB、攻擊面更小 |
 | 先 `COPY pom.xml` 再 `COPY src` | 依賴層可重用；只改程式時 `package` 5.8s，不用重抓依賴 |
 | 容器以 non-root（uid 1001）執行 | 降低應用被利用後的影響；`docker exec claim-app id` 可驗證 |
-| D16 單容器用 `host.docker.internal` 連 DB／Redis | 連宿主機 Compose 曝露的 port；D17 改 service name 與 healthcheck |
+| D16 單容器用 `host.docker.internal` 連 DB／Redis | 連宿主機 Compose 曝露的 port；D17 已改 service name 與 healthcheck |
+| app 用 service name 連 MySQL／Redis | Compose default network 的 DNS；容器內 `localhost` 是容器自己 |
+| readiness 含 DB、不含 Redis | DB 是接流量的必要條件；Redis 是加速器，掛掉可降級查 DB |
+| liveness 不含外部依賴 | 避免 DB／Redis 短暫異常造成容器重啟風暴 |
+| `mem_limit` + `MaxRAMPercentage=75` | 讓 JVM 依 cgroup 上限縮放 heap，留 25% 給非 heap 記憶體 |
+| `stop_grace_period` 大於 shutdown timeout | 讓 Spring 完成進行中請求；Docker 預設 10 秒會提前 SIGKILL |
+| exec form entrypoint | Java 是 PID 1，SIGTERM 才能觸發 graceful shutdown |
 
 ## 已知限制與後續
 
@@ -399,11 +412,12 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 - 給付端目前沒有查詢 API（只能用 claim 狀態判斷是否已給付）
 - 列表查詢使用 offset 分頁，深頁面成本 O(offset)；keyset／cursor 分頁未實作（W3）
 - 無 CI／CD、無 OpenAPI 文件（D18／Week 4）
-- app 尚未進 Compose，無 JVM 記憶體旗標、graceful shutdown 與 healthcheck（D17）
+- Compose 的 healthcheck 只標記狀態，不會自動重啟 unhealthy 容器；正式環境需 orchestrator 的 readiness／liveness probe
+- MySQL／Redis 的 3306／6379 仍曝露到宿主機（練習方便），正式環境應移除
 - image 基底使用 rolling tag（未 pin digest），正式環境應鎖定版本
 - `docker-compose.yml` 的密碼為練習用固定值，正式環境需外部化
 - `/actuator/health` 目前 `show-details: always`，正式環境應關閉
 
 ## 相關文件
 
-- [`docs/notes.md`](docs/notes.md)：技術問答總筆記（Java／Spring 基礎、狀態機與樂觀鎖、稽核與隔離、Redis 快取與失效、SQL 效能實測、給付冪等與併發、容器化、踩坑速查）
+- [`docs/notes.md`](docs/notes.md)：技術問答總筆記（Java／Spring 基礎、狀態機與樂觀鎖、稽核與隔離、Redis 快取與失效、SQL 效能實測、給付冪等與併發、容器化與 Compose、踩坑速查）
