@@ -2,7 +2,7 @@
 
 > 以問答整理本專案的設計取捨、原理與實測數據，適合通勤或零碎時間閱讀。
 > 每題先自己想一遍，再對照「重點」、「延伸討論」與「常見誤解」。
-> 對應版本：`v0.2.0` 基線＋W3 D15 給付冪等、D16 容器化、D17 Compose 全棧（Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-19。
+> 對應版本：`v0.2.0` 基線＋W3 D15 給付冪等、D16 容器化、D17 Compose 全棧、D18 GitHub Actions CI（Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-21。
 
 ---
 
@@ -1378,7 +1378,164 @@ USER app
 
 ---
 
-## 十、效能實測總表
+## 十、CI/CD 與 PR 流程（W3 D18）
+
+### Q52. GitHub Actions 有哪些核心概念？一個 workflow 怎麼組成？
+
+**重點**
+
+- **Workflow**：`.github/workflows/*.yml`；由 **Event** 觸發，內含一或多個 **Job**。
+- **Job**：預設平行、各自在乾淨的 runner 上跑（不共用檔案系統）；用 `needs:` 才能串依賴。
+- **Step**：Job 內依序執行；`uses:` 呼叫 action（如 `actions/checkout@v4`），`run:` 執行 shell 指令。
+- **Runner**：`ubuntu-latest` 是 GitHub 託管的乾淨 VM；`runs-on` 指定環境。
+- **Action**：可重用套件；本專案用了 `checkout`、`setup-java`、`upload-artifact`。
+- 本專案：1 個 workflow（CI）、1 個 job（`build`）、6 個 step；`timeout-minutes: 20` 防測試卡死佔用 runner。
+- `GITHUB_TOKEN` 由 runner 自動注入；`permissions` 控制它的權限。
+
+**延伸討論**
+
+- Job 之間要傳檔案？→ 用 `actions/upload-artifact`＋`download-artifact`，不是共用目錄。
+- Matrix？→ 同時測多個 JDK／OS 版本；本專案 JDK 固定 21，不需要。
+- 自架 runner vs GitHub-hosted？→ 自架可接內網但需自己維護與隔離；hosted 每次乾淨、可重現。
+- 機密怎麼給？→ Repository secrets＋`${{ secrets.X }}`；但 fork PR 預設拿不到 secrets、token 唯讀。
+
+**常見誤解**
+
+- 以為同一 workflow 的 job 會共用 workspace。
+- 以為 workflow 只能在 default branch 觸發（`pull_request` 會讀 PR head branch 的 workflow）。
+
+---
+
+### Q53. 為什麼 `.github/workflows/ci.yml` 只在 feature branch，開 PR 也能觸發 CI？
+
+**重點**
+
+- `push` 事件：GitHub 先讀「被 push 的 ref」上的 workflow，再套 `on.push.branches` 過濾。push `ci/github-actions` → 讀到 workflow，但 branch ≠ `master` → **不觸發**。
+- `pull_request` 事件：事件是 base `master` 上的 PR 活動，但 workflow 定義取自 **PR head branch（合併後的 merge commit）**；所以「新增 CI 的 PR」能自己驗證自己。
+- PR run 的 `GITHUB_SHA` 是 `refs/pull/<N>/merge`（head 合併進 base 的測試合併）；`checkout` 預設抓這個 commit，測的是整合結果。
+- Merge 進 `master` 後，`push` 事件才用 `master` 上的 workflow 跑最後一次確認。
+
+**延伸討論**
+
+- 想讓 feature branch push 也跑？→ `push.branches: [master, 'ci/**']`；但開 PR 後會多一個重複 run。
+- `pull_request_target` 的差別？→ 在 base 分支上下文執行、可拿 secrets；**不可**拿來 checkout 或執行不受信任 PR 的程式碼。
+- 怎麼擋住紅燈 merge？→ branch protection 把 CI check 設為 required，再要求 review 與禁止 force push。
+- 從 Actions 頁怎麼確認？→ run 左側顯示事件（`pull_request`／`push`）與 ref（`refs/pull/N/merge`／`refs/heads/master`）。
+
+**常見誤解**
+
+- 「workflow 還沒 merge 到 master，所以不會跑」。
+- 「push feature branch 就一定會跑 CI」→ 取決於 `branches` filter；本專案設計上靠 PR run。
+
+---
+
+### Q54. `setup-java` 的 `cache: maven` 快取什麼？`concurrency` 與 `permissions` 為何要設？
+
+**重點**
+
+- `actions/setup-java@v4`：安裝指定 `distribution`（temurin）與版本（21）；`cache: maven` 快取 `~/.m2/repository`（key 與 `pom.xml` 有關），後續 run 不必重抓依賴。
+- `concurrency: { group: ci-${{ github.ref }}, cancel-in-progress: true }`：同一 ref 只留最新 run，舊的被取消；不同 branch／PR 互不影響。
+- `permissions: contents: read`：`GITHUB_TOKEN` 最小權限；本 workflow 不需寫 repo、不需推 image。
+- `timeout-minutes: 20`：避免卡死的測試佔用 runner（GitHub 預設 360 分鐘）。
+- `-B`（batch mode）：關閉互動式進度輸出，log 乾淨、可重現。
+
+**延伸討論**
+
+- cache 何時失效？→ `pom.xml` 變更或 cache 到期；也可拆 `dependency:go-offline` 讓依賴層更穩。
+- PR 的 `github.ref` 是什麼？→ `refs/pull/N/merge`；同 PR 新 commit 會取消舊 run；push `master` 是 `refs/heads/master`。
+- 為何不用 `paths` filter 跳過文件改動？→ 成本低，且 required check 若被 skip 可能卡住 PR。
+
+**常見誤解**
+
+- 以為 `cache: maven` 會快取 `target/`（不會，只快取 Maven 本地倉庫）。
+- 以為 `cancel-in-progress` 會取消其他 branch 的 build（只影響同 group）。
+
+---
+
+### Q55. 為什麼 CI 能跑 Testcontainers？需要 Docker Compose 嗎？
+
+**重點**
+
+- GitHub 託管 `ubuntu-latest` runner 預裝 Docker Engine；Testcontainers 直接起 `mysql:8.4`、`redis:7.4` 容器。
+- **不需要 `docker compose up`**：測試用 Testcontainers 動態 port；`./mvnw -B verify` 一次跑完 59 支（含快取、給付冪等、併發）。
+- 與本機差異：本機是 Windows＋Docker Desktop；CI 是 Linux 容器，換行／路徑由 `.gitattributes`（`mvnw` 強制 LF）處理。
+- CI 每次都是乾淨環境，能抓出「本機殘留狀態」掩蓋的問題。
+
+**延伸討論**
+
+- Testcontainers 在 CI 常見失敗？→ image pull timeout、記憶體不足、Docker socket 權限；可預拉 image 或調高資源。
+- 想更快？→ 把 MySQL／Redis 改成 service container 共用，但失去每測試隔離與版本一致性。
+- 併發測試在 2 core runner 會 flaky 嗎？→ 本專案用 `CyclicBarrier` 卡在讀後寫前，目前穩定；仍要觀察重跑結果。
+
+**常見誤解**
+
+- 以為 CI 要另寫一套「只跑單元測試」的指令（本專案直接 `verify`）。
+- 以為 CI 也要先 `docker compose up`。
+
+---
+
+### Q56. 為什麼用 `if: always()` 上傳 Surefire 報告？CI 紅了怎麼排查？
+
+**重點**
+
+- Step 預設「前面失敗就跳過」；`if: always()` 讓上傳在測試失敗時照跑。
+- `actions/upload-artifact@v4` 上傳 `target/surefire-reports/`；`if-no-files-found: ignore` 避免沒報告時再報錯。
+- 排查順序：看哪個 step 紅 → 看 log 的 `Failures: N` 與 stack → 下載 Surefire artifact 或本機重跑 `./mvnw -B -Dtest=ClassName#method test`。
+
+**延伸討論**
+
+- 要不要上傳 JaCoCo coverage？→ 可加，但先求 CI 穩定；coverage 門檻是下一步。
+- 為何不用 `continue-on-error`？→ 那會讓 job 變綠，失去 gate 意義。
+- 為何不把報告 commit 進 repo？→ 產物不進版控；artifact 有時效（預設 90 天）。
+
+**常見誤解**
+
+- 以為 `if: always()` 會讓失敗的 job 變成功（不會，只控制該 step 是否執行）。
+- 以為只有本機能重現才叫 bug（CI 的環境差異本身就是線索）。
+
+---
+
+### Q57. PR 流程、branch strategy 與 code review 重點？Jenkins 對照怎麼講？
+
+**重點**
+
+- 本專案：`master` 保持可發布；每個變更開短命 feature branch（如 `ci/github-actions`）→ push → 開 PR → CI 綠 → merge → 刪 branch。
+- PR 內容：改什麼、為什麼、怎麼驗證（指令／測試數）、風險與 rollback。
+- Code review 重點：正確性（交易邊界、併發、例外）、可測試性、命名與一致性、安全（權限、輸入驗證、secrets）、文件同步（README／notes）。
+- Jenkins 對照（只讀不實作）：
+  - Declarative Pipeline：`pipeline { agent; stages { stage('Build') { steps { ... } } } }`
+  - 憑證：`withCredentials([string(credentialsId: '...', variable: '...')])`
+  - 收尾：`post { success; failure; always }`
+  - rollback 不是 Jenkins 內建功能，而是「保留前版 artifact／image tag＋重新部署」的流程設計。
+- GitHub Actions 用 YAML＋marketplace actions＋短期 token；Jenkins 多為自架 master／agent，外掛與維護成本較高。
+
+**延伸討論**
+
+- Trunk-based vs Git Flow？→ 小團隊／持續部署常用 trunk-based＋短命 branch；本專案用短命 branch＋PR 即可。
+- CI 與 CD 差別？→ CI 驗證整合；CD 自動部署到環境；本專案目前只有 CI。
+- 面試被問「CI 綠就代表沒 bug 嗎？」→ 只代表自動化測試通過；測試涵蓋不到的整合、資料、環境問題仍要靠 review、監控與測試補強。
+
+**常見誤解**
+
+- 「CI 綠就代表沒 bug」。
+- 「Jenkins 負責 rollback」。
+
+---
+
+### 實測數據
+
+| 項目 | 結果 |
+|---|---|
+| 開 PR（`ci/github-actions` → `master`） | `pull_request` run：success |
+| Merge 後 push `master` | `push` run：success |
+| 觸發設定 | `push` 僅 `master`；`pull_request` 僅 `master`（feature branch push 不另跑） |
+| Workflow | `.github/workflows/ci.yml`；1 job、6 steps；`ubuntu-latest`、Temurin 21 |
+| 測試 | `./mvnw -B verify` 59 支（Testcontainers `mysql:8.4`／`redis:7.4`） |
+| 已知限制 | 無 CD／staging；無 coverage 門檻與靜態分析 |
+
+---
+
+## 十一、效能實測總表
 
 | 實驗 | 寫法 | 讀取列數 | 時間 | 結論 |
 |---|---|---|---|---|
@@ -1395,7 +1552,7 @@ USER app
 
 ---
 
-## 十一、實作踩坑速查
+## 十二、實作踩坑速查
 
 | 症狀 | 原因 | 解法 |
 |---|---|---|
@@ -1414,12 +1571,17 @@ USER app
 | 給付冪等測試若加 `@Transactional`，撞 unique 後重查贏家失敗 | 交易被標 rollback-only，例外後無法在同一交易繼續 | 測試不加 `@Transactional`；service 用 `TransactionTemplate` 切交易、例外在交易外 catch |
 | 第一次 `docker build` 超過 10 分鐘，像卡住 | 下載 base image（Maven 246s、JRE 112s）＋`dependency:go-offline`（510s） | 屬正常；第二次只改 `src` 時依賴層命中，`package` 5.8s |
 | `docker exec claim-app cat /sys/fs/cgroup/memory.max` 變成 `C:/Program Files/Git/...` | Git Bash（MSYS2）把以 `/` 開頭的參數轉成 Windows 路徑 | `docker exec claim-app sh -c 'cat /sys/fs/cgroup/memory.max'`，或 `MSYS_NO_PATHCONV=1`，或路徑前加 `//` |
+| workflow 只在 feature branch，PR 卻觸發 CI | `pull_request` 事件從 PR head branch 讀 workflow；`push` 則讀被 push 的 ref 再套 branch filter | 屬正常；`master` 的 push run 在 merge 後才跑（見 Q53） |
+| push feature branch 沒跑 CI | `on.push.branches: [master]` 把其他 branch 濾掉 | 設計如此，靠 PR run；要直接跑就加 branch pattern |
+| CI 上 `./mvnw` 出現 Permission denied | repo 內 `mvnw` 的 git mode 是 100644 | `git update-index --chmod=+x mvnw`＋workflow 加 `chmod +x mvnw` |
+| 重灌後 `git status` 報 dubious ownership | 新機 SID 與舊機不同，owner 不符 | `git config --global --add safe.directory D:/opencode/claim-service` |
 
 ---
 
-## 十二、專案位置速查
+## 十三、專案位置速查
 
 - API、錯誤碼、快取設計、Docker 與已知限制：見根目錄 [`README.md`](../README.md)。
 - 資料庫 migration：`src/main/resources/db/migration/`（V1–V6）。
 - 核心程式：`src/main/java/com/example/claim/`（`claim`、`payout`、`cache`、`audit`、`common`）；測試：`src/test/java/com/example/claim/`。
 - 容器：`Dockerfile`（multi-stage）、`.dockerignore`、`docker-compose.yml`（app＋MySQL＋Redis、healthcheck、probes）。
+- CI：`.github/workflows/ci.yml`（`push`／`pull_request` 限 `master`、JDK 21、Maven cache、上傳 Surefire 報告）。

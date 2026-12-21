@@ -1,11 +1,13 @@
 # claim-service
 
+[![CI](https://github.com/hanlinyah/claim-service/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/hanlinyah/claim-service/actions/workflows/ci.yml)
+
 保險理賠案件服務。以理賠案件為主線的 Spring Boot 後端練習專案。
 
 以「理賠案件」為主線，逐步實作 CRUD、分頁與索引、狀態機、併發派案、稽核、Redis 快取、
 冪等給付、Docker 與 CI。每個階段都附測試與筆記，方便回顧設計決策。
 
-- 目前進度：Week 3 D15–D17 完成（給付冪等與併發、multi-stage Dockerfile、Compose 全棧與 healthcheck）
+- 目前進度：Week 3 D15–D18 完成（給付冪等與併發、multi-stage Dockerfile、Compose 全棧與 healthcheck、GitHub Actions CI）
 - 版本：`v0.2.0`（Week 2 基線；Week 3 進行中）
 
 ## 技術棧
@@ -19,6 +21,7 @@
 | Schema 管理 | Flyway（`ddl-auto=validate`） |
 | 測試 | JUnit 5、AssertJ、Mockito、Testcontainers 2.0.5 |
 | 建置 | Maven 3.10.3（Wrapper 3.10.2） |
+| CI | GitHub Actions（JDK 21 Temurin、Maven cache、Testcontainers） |
 | 環境 | Windows 11 + Git Bash + Eclipse 4.42.0（Spring Tools 5.5.0） |
 
 ## 架構
@@ -229,6 +232,24 @@ docker compose start app
 - Compose 的 healthcheck 只標記狀態，不會自動重啟 unhealthy 容器；正式環境由 orchestrator 的 probes 處理。
 - D16 單容器階段曾用 `host.docker.internal` 連宿主機；D17 已改為 Compose service name。
 
+## CI（Week 3 D18）
+
+GitHub Actions：`.github/workflows/ci.yml`，在 `ubuntu-latest` 上以 JDK 21 跑 `./mvnw -B verify`（單元＋整合測試 59 支）。
+
+| 項目 | 設計 |
+|---|---|
+| 觸發 | `push` 僅 `master`；`pull_request` 僅對 `master`（feature branch 靠 PR 跑 CI，不重複觸發） |
+| 權限 | `permissions: contents: read`（最小權限；PR 事件不暴露 secrets） |
+| 併發 | `concurrency: ci-${{ github.ref }}`＋`cancel-in-progress: true`（同 ref 新 push 取消舊 run） |
+| 步驟 | `checkout@v4` → `setup-java@v4`（temurin 21、`cache: maven`）→ `chmod +x mvnw` → `./mvnw -B verify` → 上傳 Surefire 報告 |
+| Testcontainers | runner 內建 Docker，測試自己起 `mysql:8.4`／`redis:7.4`，不需 `docker compose up` |
+| 報告 | `actions/upload-artifact@v4`，`if: always()`（測試失敗也保留報告） |
+| PR 流程 | feature branch → PR（CI 綠）→ merge；`master` 的 push run 再做最後確認 |
+
+- workflow 檔在 PR head branch 上也會被執行：`pull_request` 事件是從 PR 分支讀 workflow 定義，所以「新增 CI 的 PR」能自我驗證。
+- `actions/checkout` 在 PR 事件 checkout 的是 `refs/pull/<N>/merge`（head 合併進 base），測的是整合結果。
+- 只 push feature branch、尚未開 PR 時不會有 run，這是 `push.branches: [master]` 的預期行為。
+
 ## 本機啟動
 
 前置：JDK 21、Docker Desktop（Linux containers）。
@@ -318,6 +339,9 @@ docker compose up -d
 
 ```
 claim-service/
+├── .github/
+│   └── workflows/
+│       └── ci.yml              # GitHub Actions（push master／PR master）
 ├── docs/
 │   └── notes.md                # 技術問答總筆記（原理、設計取捨、實測數據、踩坑速查）
 ├── http/
@@ -395,6 +419,11 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 | `mem_limit` + `MaxRAMPercentage=75` | 讓 JVM 依 cgroup 上限縮放 heap，留 25% 給非 heap 記憶體 |
 | `stop_grace_period` 大於 shutdown timeout | 讓 Spring 完成進行中請求；Docker 預設 10 秒會提前 SIGKILL |
 | exec form entrypoint | Java 是 PID 1，SIGTERM 才能觸發 graceful shutdown |
+| CI `push` 限 `master`＋`pull_request` 限 `master` | feature branch 靠 PR 跑 CI，避免 push 與 PR 重複觸發 |
+| `chmod +x mvnw`（workflow）＋git 設 executable | 舊 repo 的 `mvnw` mode 是 100644；雙保險避免 runner 權限錯誤 |
+| `permissions: contents: read` | 最小權限；fork PR 的 token 也唯讀，降低風險 |
+| `concurrency`＋`cancel-in-progress` | 連續 push 只留最新 run，省 runner 與等待時間 |
+| Surefire 報告用 `if: always()` 上傳 | 測試失敗時仍能下載報告排查，不必重跑 |
 
 ## 已知限制與後續
 
@@ -411,7 +440,8 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 - `claim_payout` 的 idempotency key 永久保留、無過期清理；未來 request 若有 body 需再比對 request hash
 - 給付端目前沒有查詢 API（只能用 claim 狀態判斷是否已給付）
 - 列表查詢使用 offset 分頁，深頁面成本 O(offset)；keyset／cursor 分頁未實作（W3）
-- 無 CI／CD、無 OpenAPI 文件（D18／Week 4）
+- 無 CD／自動部署與 staging 環境；CI 僅 build＋test，尚無 coverage 門檻與靜態分析
+- 無 OpenAPI 文件（Week 4）
 - Compose 的 healthcheck 只標記狀態，不會自動重啟 unhealthy 容器；正式環境需 orchestrator 的 readiness／liveness probe
 - MySQL／Redis 的 3306／6379 仍曝露到宿主機（練習方便），正式環境應移除
 - image 基底使用 rolling tag（未 pin digest），正式環境應鎖定版本
