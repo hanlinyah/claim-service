@@ -2,7 +2,7 @@
 
 > 以問答整理本專案的設計取捨、原理與實測數據，適合通勤或零碎時間閱讀。
 > 每題先自己想一遍，再對照「重點」、「延伸討論」與「常見誤解」。
-> 對應版本：`v0.2.0` 基線＋W3 D15 給付冪等、D16 容器化、D17 Compose 全棧、D18 GitHub Actions CI（Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-21。
+> 對應版本：`v0.2.0` 基線＋W3 D15 給付冪等、D16 容器化、D17 Compose 全棧、D18 GitHub Actions CI、D19 可觀測性與 JVM 排查（Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-23。
 
 ---
 
@@ -1535,7 +1535,193 @@ USER app
 
 ---
 
-## 十一、效能實測總表
+## 十一、可觀測性與 JVM 排查（W3 D19）
+
+### Q58. Micrometer、Actuator、Prometheus 三者關係？本專案怎麼接？
+
+**重點**
+
+- **Micrometer**：應用層 metrics facade（像 SLF4J），透過 `MeterRegistry` 收 counter／gauge／timer；Spring Boot Actuator 自動配置 JVM、HTTP、Hikari、Logback 等指標。
+- 加 `io.micrometer:micrometer-registry-prometheus` → Boot 自動配置 `PrometheusMeterRegistry`，`/actuator/prometheus` 以 Prometheus text exposition format 輸出。
+- `management.endpoints.web.exposure.include` 要含 `prometheus`（預設只曝露 `health`）；`/actuator/metrics` 是 JSON 查詢用，Prometheus 是給 scrape 的格式。
+- `management.metrics.tags.application: ${spring.application.name}` → 所有指標帶 `application="claim-service"` label，多服務彙整時可區分。
+- `management.metrics.distribution.percentiles-histogram.http.server.requests: true` → 產生 `_bucket` series，Prometheus 才能用 `histogram_quantile(0.95, ...)` 算 P95／P99；沒開只有 count／sum／max。
+- 自訂 metric：`claim.cache.requests{result=hit|miss|null_hit|redis_error}` 在 Prometheus 變成 `claim_cache_requests_total{result="hit"}`（Micrometer 命名轉換：`.` → `_`、counter 加 `_total`）。
+- 實測：`jvm_memory_used_bytes{area="heap",id="Eden Space"}`、`Tenured Gen`（G1 的 old gen 名稱）、`Metaspace`；`http_server_requests_seconds_count{...uri="/actuator/health/**"...} 2`。
+- 自訂 counter 是**第一次有樣本才出現**：要打過會走快取的 `GET /api/v1/claims/{id}`，`claim_cache_requests_total` 才會出現在 scrape 結果。
+
+**延伸討論**
+
+- 為什麼不用 `/actuator/metrics` 當監控來源？→ 它是除錯查詢用的 JSON；Prometheus 要的是穩定的文字格式＋labels＋histogram。
+- Label 高基數（cardinality）陷阱？→ 不可把 `claimId`／`userId` 當 label，series 會爆量；用 `uri` 樣板、`method`、`status`、`outcome`。
+- Prometheus 怎麼拿資料？→ pull model，定期 scrape `/actuator/prometheus`；Grafana 查 Prometheus；告警交 Alertmanager（本專案只做應用端暴露，未架 server）。
+
+**常見誤解**
+
+- 「有 Micrometer 就會自動有 `/actuator/prometheus`」→ 還需要 registry 依賴＋exposure 設定。
+- 「Micrometer 指標名稱跟 Prometheus 一模一樣」→ `.` 換 `_`、counter 加 `_total`。
+
+---
+
+### Q59. `TraceIdFilter` 怎麼設計？MDC、`OncePerRequestFilter`、log pattern 有什麼眉角？
+
+**重點**
+
+- **MDC**（Mapped Diagnostic Context）是 SLF4J 以 `ThreadLocal` 存的 key-value；log pattern 用 `%X{traceId:-}` 取值（沒有值時為空）。
+- `OncePerRequestFilter`：同一個 request 的 forward／include 不會重複執行；`@Order(Ordered.HIGHEST_PRECEDENCE)` 最早跑，後續 filter、controller、`GlobalExceptionHandler` 的 log 都帶得到 `traceId`。
+- 外部 header `X-Trace-Id` 先驗格式（`^[A-Za-z0-9_-]{8,64}$`）：防止 CRLF log injection 與超長字串；沒帶或格式不符就產生 32 碼 hex UUID。
+- 回應 header 帶 `X-Trace-Id`：client 回報問題時可對照 log。
+- `finally { MDC.remove(MDC_KEY); }`：Tomcat 執行緒池會重用執行緒，不清理會污染下一個 request（`MDC.clear()` 太暴力，可能清掉別人的 context）。
+- log pattern：`logging.pattern.level: "%5p [traceId=%X{traceId:-}]"`。
+- 實測 log：
+  - `2026-12-22T21:52:43.478Z  WARN [traceId=drill-trace-0001] 1 --- [claim-service] [nio-8080-exec-5] c.e.claim.common.GlobalExceptionHandler : invalid request parameter: status=FOO`
+- 容器預設時區是 UTC，log 尾端是 `Z`；要台灣時間可設 `TZ=Asia/Taipei` 或在 log pattern 指定時區。
+
+**延伸討論**
+
+- 微服務的分散式追蹤？→ 需要 Micrometer Tracing／OpenTelemetry，傳 W3C `traceparent`，有 `traceId`＋`spanId` 與跨服務 propagation；本專案是單體，自訂 traceId 足夠。
+- `@Async`／`CompletableFuture` 會帶到 MDC 嗎？→ 不會，MDC 綁在執行緒；要用 `TaskDecorator` 複製 context。
+- 為什麼不用 Spring Boot 的 `logging.pattern.correlation`？→ 那是搭配 Micrometer Tracing 時自動填 `traceId`／`spanId`；自訂 filter 用 `logging.pattern.level` 即可。
+
+**常見誤解**
+
+- 接受任意 `X-Trace-Id`（可被用來偽造或注入 log）。
+- 以為 MDC 會自動跨執行緒。
+- 只 `put` 卻忘了在 `finally` `remove`。
+
+---
+
+### Q60. `/actuator/metrics` 與 `/actuator/prometheus` 要看哪些指標？怎麼回答「怎麼知道服務健康」？
+
+**重點**
+
+- Google SRE 四個黃金訊號：**Latency、Traffic、Errors、Saturation**。
+- 本專案對應：
+  - Traffic：`http_server_requests_seconds_count`
+  - Latency：`http_server_requests_seconds_bucket`（算 P95／P99）或 `_max`
+  - Errors：`http_server_requests_seconds_count{outcome="CLIENT_ERROR"／"SERVER_ERROR"}`、`status="5xx"`
+  - Saturation：`jvm_memory_used_bytes`、`jvm_gc_pause_seconds`、`hikaricp_connections_*`、`system_cpu_usage`、`process_cpu_usage`
+- 自訂快取：`claim_cache_requests_total{result=...}` → hit ratio = `hit / (hit + miss + null_hit + redis_error)`。
+- `/actuator/health` 與 metrics 是互補：health 是二值（UP／DOWN，給 probe 與 LB 用）；metrics 是趨勢，給告警與容量規劃。
+- 實測：Eden 4.8 MB、Tenured 35 MB、Metaspace 95 MB；打兩次 `/actuator/health` 後，`uri="/actuator/health/**"` 的 counter 為 2。
+
+**延伸討論**
+
+- `uri` label 是實際路徑還是樣板？→ Spring MVC 用 mapping pattern（如 `/api/v1/claims/{id}`），避免高基數；404／未匹配會是 `NOT_FOUND`／`/**`。
+- 正式環境為什麼要關 `show-details: always` 並限制 `/actuator/prometheus`？→ 會暴露 DB／Redis 狀態與 JVM 內部資訊；只開內網、管理埠或加認證。
+- histogram 成本？→ 每個 URI×status 會多出 bucket series，cardinality 與儲存量增加；用符合 SLO 的 buckets。
+
+**常見誤解**
+
+- 「`/actuator/health` UP 就代表服務正常」→ 可能正在大量 500 或高延遲。
+- 把 `claimId`／`userId` 當 metric label。
+
+---
+
+### Q61. 為什麼 runtime 容器裡沒有 `jcmd`／`jstack`？那要怎麼排查 JVM？
+
+**重點**
+
+- D16 的 runtime 基底 `eclipse-temurin:21-jre-jammy` 是 **JRE**，只有 `java` 等執行檔；`jcmd`／`jstack`／`jfr` 屬 JDK 工具（實測 `command -v jcmd jstack jfr` 只有 `/opt/java/openjdk/bin/java`）。
+- 本次演練改在**本機 JDK 21 的 app process**：`jcmd -l` 找到 `target/claim-service-0.2.0.jar` 的 PID（同機也會列 Eclipse、lemminx、spring-boot-language-server）。
+- 容器排查替代方案：
+  - JDK debug image／ephemeral debug container（共享 PID namespace 與權限）
+  - 臨時換成 JDK runtime（僅排查用，image 會變大）
+  - Actuator `/actuator/threaddump`／`/actuator/heapdump`（須加認證）
+  - 啟動時就掛 `-XX:StartFlightRecording=...` 做 JFR
+- 不把 JDK 工具塞進 production JRE image：維持 image 小與攻擊面小。
+- 實測：
+  - `jcmd <pid> VM.version` → `OpenJDK 64-Bit Server VM version 21.0.13.1+2-LTS`
+  - `jcmd <pid> VM.flags` → `-XX:+UseG1GC`、`-XX:MaxHeapSize=6362759168`（本機依宿主機記憶體估算，不是容器 limit）、`-XX:+UseCompressedOops` 等
+  - `jcmd <pid> GC.heap_info` → `garbage-first heap total 221184K, used 148669K`、`Metaspace used 92254K, committed 93184K`
+- 對照 D17 容器內：`mem_limit 512m`＋`MaxRAMPercentage=75` → `MaxHeapSize=402653184`（384 MiB）；容器內 JVM 才會依 cgroup 縮放。
+
+**延伸討論**
+
+- 為什麼 `jcmd <pid> Thread_info` 回 `Unknown diagnostic command`？→ 沒有這個命令；要用 `Thread.print`（`jstack` 的等價品）。
+- `jcmd -l` 與 `jps` 差別？→ 都列 JVM process；`jcmd` 還能下診斷命令。
+- 排查順序？→ 看 metrics（錯誤率／延遲／GC）→ thread dump（卡在哪）→ JFR（週期取樣）→ heap dump（懷疑洩漏才做，成本高且會 STW）。
+
+**常見誤解**
+
+- 以為 JRE image 內建 `jcmd`／`jstack`。
+- 把 `Thread_info` 當成指令。
+- 在 production 隨意 `GC.heap_dump`（檔案巨大且會 stop-the-world）。
+
+---
+
+### Q62. `jcmd Thread.print`、`jstack`、JFR 怎麼用？怎麼看？
+
+**重點**
+
+- `jstack -l <pid>` ≈ `jcmd <pid> Thread.print -l`：列出每個執行緒狀態（`RUNNABLE`／`WAITING`／`TIMED_WAITING`／`BLOCKED`）、stack、locked synchronizers，並自動偵測 deadlock。
+- 常見判讀：
+  - `WAITING (parking)` 停在 `ThreadPoolExecutor.getTask` → 閒置 worker
+  - `BLOCKED` 等 monitor → 鎖競爭
+  - `RUNNABLE` 停在 `socketRead`／`socketAccept` → 等 IO（正常）
+  - 大量執行緒停在同一段 business code → 效能瓶頸線索
+- `GC.heap_info`：G1 的 total／used、young／survivor region 數、Metaspace 使用量；要看物件直方圖用 `GC.class_histogram`（會 STW）。
+- **JFR**（JDK Flight Recorder）：`jcmd <pid> JFR.start name=drill duration=30s filename=drill.jfr settings=profile` → 30 秒後自動停止並寫檔；`JFR.check` 查錄製狀態；可用 JDK Mission Control 開 `.jfr`。
+- 實測：`drill.jfr` 368,229 bytes；執行 `JFR.check` 時 recording 已因 duration 到期自動結束，因此回 `No available recordings.`（檔案已寫出，不是失敗）。
+- JFR 是 event-based、低 overhead（`profile` 約幾 %），適合 production 短時間取樣。
+
+**延伸討論**
+
+- 想中途抓檔案？→ `jcmd <pid> JFR.dump name=drill filename=...`，或 `JFR.stop`。
+- 怎麼讓 JFR 在啟動就開？→ `-XX:StartFlightRecording=filename=...,settings=profile,duration=60s`（可放 `JAVA_TOOL_OPTIONS`）。
+- Thread dump 要看什麼？→ BLOCKED 的鎖鏈、長時間 RUNNABLE 的 stack、Tomcat `http-nio-*` 是否滿、deadlock 區塊。
+- 為什麼本次容器內不能用 JFR？→ 同 Q61，JRE image 沒有 `jfr`／`jcmd`。
+
+**常見誤解**
+
+- 把 `.jfr`／thread dump 檔 commit 進 repo（含環境資訊且體積大；本次 `drill.jfr` 誤入 commit，已移除並加 `.gitignore`）。
+- `JFR.check` 沒看到 recording 就以為 JFR 失敗（也可能只是已結束）。
+
+---
+
+### Q63. 面試怎麼用 60–90 秒講「可觀測性＋一次 JVM 排查」？
+
+**重點**
+
+- 用 STAR 骨架：
+  - 情境：單體理賠服務需要回答「服務健康嗎？慢在哪？哪個請求出事？」
+  - 行動：加 Prometheus registry＋histogram＋application tag；自訂 `TraceIdFilter` 把 `X-Trace-Id`／UUID 放進 MDC 與回應 header；用 `jcmd`／JFR 做 30 分鐘排查演練
+  - 結果：`/actuator/prometheus` 有 JVM／HTTP／cache 指標；400 回應與 log 可用 `drill-trace-0001` 對上；取得 `VM.flags`、`GC.heap_info`、`drill.jfr`（368 KB）
+- 一定要講取捨：
+  - 自訂 traceId 而非 Micrometer Tracing：單體夠用、零額外依賴；多服務要 W3C `traceparent`＋spanId。
+  - JRE image 不放 JDK 工具：image 小、攻擊面小；排查靠本機 JDK／debug container／Actuator。
+  - histogram 打開會增加 series 數，但才能算 P95／P99。
+
+**延伸討論**
+
+- 被問「為什麼不用 OpenTelemetry」→ 範圍控制；先把 metrics／log／traceId 最小閉環做好，微服務再上自動 instrumentation、sampling、exporter。
+- 被問「告警怎麼設」→ 依 SLO：P95 延遲、5xx 比例、GC pause、heap after GC、Hikari pending threads；用 burn rate 避免吵鬧。
+- 被問「log 怎麼集中」→ 結構化 JSON log＋集中式系統（ELK／Loki）＋traceId 串連；本專案目前是文字 log＋traceId。
+
+**常見誤解**
+
+- 只背工具名（Prometheus、Grafana、JFR），講不出指標名稱、取捨與實測數據。
+
+---
+
+### 實測數據
+
+| 項目 | 結果 |
+|---|---|
+| Prometheus | `/actuator/prometheus` 可讀；`jvm_memory_used_bytes`（Eden 4.8 MB、Tenured 35 MB、Metaspace 95 MB）、`http_server_requests_seconds_count{uri="/actuator/health/**"} 2` |
+| traceId | `curl -H "X-Trace-Id: drill-trace-0001"` → 回應 header 同值；log 出現 `WARN [traceId=drill-trace-0001] ... invalid request parameter: status=FOO` |
+| 測試 | `./mvnw -B verify` 63 支全綠（新增 `TraceIdFilterTest` 4 支） |
+| `jcmd -l` | 找到 PID 20304（`target/claim-service-0.2.0.jar`） |
+| `VM.version` | OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS |
+| `VM.flags` | `-XX:+UseG1GC`、`-XX:MaxHeapSize=6362759168`（本機）、`-XX:+UseCompressedOops` |
+| `GC.heap_info` | G1 heap total 221,184K／used 148,669K；Metaspace used 92,254K |
+| JFR | `JFR.start name=drill duration=30s settings=profile` → `drill.jfr` 368,229 bytes；`JFR.check` 於結束後回 `No available recordings.` |
+| 容器限制 | `eclipse-temurin:21-jre-jammy` 只有 `java`，無 `jcmd`／`jstack`／`jfr`；演練於本機 JDK process |
+| 踩坑 | `jcmd <pid> Thread_info` → `Unknown diagnostic command`（應用 `Thread.print`）；`drill.jfr` 誤入 commit，已移除並加 `.gitignore` |
+
+---
+
+## 十二、效能實測總表
 
 | 實驗 | 寫法 | 讀取列數 | 時間 | 結論 |
 |---|---|---|---|---|
@@ -1552,7 +1738,7 @@ USER app
 
 ---
 
-## 十二、實作踩坑速查
+## 十三、實作踩坑速查
 
 | 症狀 | 原因 | 解法 |
 |---|---|---|
@@ -1575,13 +1761,22 @@ USER app
 | push feature branch 沒跑 CI | `on.push.branches: [master]` 把其他 branch 濾掉 | 設計如此，靠 PR run；要直接跑就加 branch pattern |
 | CI 上 `./mvnw` 出現 Permission denied | repo 內 `mvnw` 的 git mode 是 100644 | `git update-index --chmod=+x mvnw`＋workflow 加 `chmod +x mvnw` |
 | 重灌後 `git status` 報 dubious ownership | 新機 SID 與舊機不同，owner 不符 | `git config --global --add safe.directory D:/opencode/claim-service` |
+| `/actuator/prometheus` 回 404 | 缺 `micrometer-registry-prometheus` 依賴，或 exposure 沒含 `prometheus` | 加依賴並設 `management.endpoints.web.exposure.include: health,info,metrics,prometheus` |
+| Prometheus scrape 不到 `claim_cache_requests_total` | 自訂 counter 尚未有樣本（還沒打過 `GET /api/v1/claims/{id}`）；或命名轉換看錯 | 先打一次會走快取的請求；Micrometer `.` → Prometheus `_`、counter 加 `_total` |
+| log 沒有 `[traceId=...]` | pattern 沒設或 filter 順序太晚；MDC 不跨執行緒 | `logging.pattern.level: "%5p [traceId=%X{traceId:-}]"`；filter 用 `HIGHEST_PRECEDENCE`；async 要手動傳 context |
+| `jcmd <pid> Thread_info` → `Unknown diagnostic command` | 沒有這個命令 | 用 `jcmd <pid> Thread.print`（等同 `jstack <pid>`）；`jcmd <pid> help` 查全部 |
+| `JFR.check` 回 `No available recordings.` | `duration=30s` 已到，recording 自動結束並寫檔 | 直接看 `drill.jfr`；要中途抓用 `JFR.dump` |
+| Git Bash `bash: $null: ambiguous redirect` | 把 PowerShell 的 `$null` 打進 Git Bash，被當成檔名 | Git Bash 用 `> /dev/null` |
+| 容器內 `jcmd: not found` | runtime 是 `eclipse-temurin:21-jre-jammy`（JRE 無 JDK 工具） | 本機 JDK process 演練，或用 JDK debug image／ephemeral container／Actuator threaddump |
+| `drill.jfr`／dump 檔被 commit 進 repo | `git add .` 前沒看 `git status` | `.gitignore` 加 `*.jfr`、`*.hprof`、`threaddump*.txt`；已 commit 用 `git rm --cached` 加後續 commit 移除 |
 
 ---
 
-## 十三、專案位置速查
+## 十四、專案位置速查
 
 - API、錯誤碼、快取設計、Docker 與已知限制：見根目錄 [`README.md`](../README.md)。
 - 資料庫 migration：`src/main/resources/db/migration/`（V1–V6）。
 - 核心程式：`src/main/java/com/example/claim/`（`claim`、`payout`、`cache`、`audit`、`common`）；測試：`src/test/java/com/example/claim/`。
 - 容器：`Dockerfile`（multi-stage）、`.dockerignore`、`docker-compose.yml`（app＋MySQL＋Redis、healthcheck、probes）。
 - CI：`.github/workflows/ci.yml`（`push`／`pull_request` 限 `master`、JDK 21、Maven cache、上傳 Surefire 報告）。
+- 觀測：`common/TraceIdFilter.java`（`X-Trace-Id`／MDC）、`application.yml` 的 `management`（metrics／prometheus／histogram）與 `logging.pattern.level`；`docs/notes.md` 第十一節。
