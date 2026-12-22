@@ -7,7 +7,7 @@
 以「理賠案件」為主線，逐步實作 CRUD、分頁與索引、狀態機、併發派案、稽核、Redis 快取、
 冪等給付、Docker 與 CI。每個階段都附測試與筆記，方便回顧設計決策。
 
-- 目前進度：Week 3 D15–D18 完成（給付冪等與併發、multi-stage Dockerfile、Compose 全棧與 healthcheck、GitHub Actions CI）
+- 目前進度：Week 3 D15–D19 完成（給付冪等與併發、multi-stage Dockerfile、Compose 全棧與 healthcheck、GitHub Actions CI、Prometheus 指標與 traceId）
 - 版本：`v0.2.0`（Week 2 基線；Week 3 進行中）
 
 ## 技術棧
@@ -22,6 +22,7 @@
 | 測試 | JUnit 5、AssertJ、Mockito、Testcontainers 2.0.5 |
 | 建置 | Maven 3.10.3（Wrapper 3.10.2） |
 | CI | GitHub Actions（JDK 21 Temurin、Maven cache、Testcontainers） |
+| 觀測 | Actuator、Micrometer、Prometheus（`/actuator/metrics`、`/actuator/prometheus`）、MDC traceId |
 | 環境 | Windows 11 + Git Bash + Eclipse 4.42.0（Spring Tools 5.5.0） |
 
 ## 架構
@@ -60,6 +61,8 @@ MySQL 8.4（schema 由 Flyway 管理）
 | GET | `/actuator/health` | 健康檢查（DB、Redis） | `200` |
 | GET | `/actuator/health/liveness` | 存活探針（只看 `livenessState`） | `200` |
 | GET | `/actuator/health/readiness` | 就緒探針（`readinessState`＋DB） | `200` |
+| GET | `/actuator/metrics` | 指標查詢（JSON，除錯用） | `200` |
+| GET | `/actuator/prometheus` | Prometheus 格式指標（scrape 用） | `200` |
 
 > `PATCH /status`、`POST /assign`、`POST /payout` 可帶 `X-Actor` header（預設 `system`）；動作會寫入 `claim_audit`，與業務更新同一個交易。
 
@@ -250,6 +253,48 @@ GitHub Actions：`.github/workflows/ci.yml`，在 `ubuntu-latest` 上以 JDK 21 
 - `actions/checkout` 在 PR 事件 checkout 的是 `refs/pull/<N>/merge`（head 合併進 base），測的是整合結果。
 - 只 push feature branch、尚未開 PR 時不會有 run，這是 `push.branches: [master]` 的預期行為。
 
+## 可觀測性（Week 3 D19）
+
+### 指標（Micrometer + Prometheus）
+
+加入 `micrometer-registry-prometheus`，`/actuator/prometheus` 以 Prometheus 文字格式輸出；所有指標帶 `application="claim-service"` label。
+
+| 指標 | 用途 |
+|---|---|
+| `http_server_requests_seconds_count`／`_bucket` | HTTP 流量、狀態分類、延遲 P95／P99（已開 `percentiles-histogram`） |
+| `jvm_memory_used_bytes`／`jvm_gc_pause_seconds` | heap／nonheap 使用量、GC 暫停 |
+| `hikaricp_connections_*` | DB 連線池使用與等待 |
+| `claim_cache_requests_total{result=hit\|miss\|null_hit\|redis_error}` | 自訂快取命中率（Micrometer `claim.cache.requests` 轉換而來；第一次有樣本才出現） |
+
+- `/actuator/metrics` 是 JSON 查詢用；`/actuator/prometheus` 是給 Prometheus 定期 scrape 的格式。
+- 自訂 metric 在 `ClaimCacheService` 以 Micrometer `Counter` 記錄（D11 加入）。
+
+### Trace ID（MDC）
+
+`TraceIdFilter`（`common/TraceIdFilter.java`，`OncePerRequestFilter`＋`Ordered.HIGHEST_PRECEDENCE`）：
+
+- 讀取 `X-Trace-Id`（須符合 `^[A-Za-z0-9_-]{8,64}$`），沒有或格式不符就產生 32 碼 hex UUID。
+- 寫入 MDC `traceId`，並在回應 header 回傳 `X-Trace-Id`。
+- `logging.pattern.level: "%5p [traceId=%X{traceId:-}]"`，每行 log 都帶 traceId；`finally` 移除 MDC，避免執行緒池污染。
+- 容器 log 預設 UTC（`Z`）；要本地時間可設 `TZ=Asia/Taipei`。
+
+```bash
+curl.exe -i "http://localhost:8080/api/v1/claims?status=FOO" -H "X-Trace-Id: drill-trace-0001"
+docker compose logs --tail 30 app | grep drill-trace-0001
+# 2026-12-22T21:52:43.478Z  WARN [traceId=drill-trace-0001] 1 --- [claim-service] ... invalid request parameter: status=FOO
+```
+
+### JVM 排查
+
+- runtime image `eclipse-temurin:21-jre-jammy` 是 **JRE**，沒有 `jcmd`／`jstack`／`jfr`（只有 `java`）。
+- 排查演練用本機 JDK 21 跑 `java -jar target/claim-service-0.2.0.jar`，再以 `jcmd <pid>` 操作：
+  - `jcmd -l`、`jcmd <pid> VM.version`、`jcmd <pid> VM.flags`
+  - `jcmd <pid> GC.heap_info`（G1 total／used、Metaspace）
+  - `jcmd <pid> Thread.print`（＝`jstack <pid>`；沒有 `Thread_info` 這個命令）
+  - `jcmd <pid> JFR.start name=drill duration=30s filename=drill.jfr settings=profile` → 30 秒後自動寫檔
+- 容器排查替代方案：JDK debug image／ephemeral debug container、Actuator `threaddump`（需權限保護）、啟動參數 `-XX:StartFlightRecording=...`。
+- `*.jfr`、`*.hprof`、`threaddump*.txt` 已列入 `.gitignore`，不進版控。
+
 ## 本機啟動
 
 前置：JDK 21、Docker Desktop（Linux containers）。
@@ -351,7 +396,7 @@ claim-service/
 │   ├── cache/                  # cache-aside（ClaimCacheService）
 │   ├── audit/                  # claim_audit（entity、repository、action）
 │   ├── payout/                 # 給付（ClaimPayout、PayoutService、PayoutResponse）
-│   └── common/                 # ApiResponse、PageResponse、ErrorCode、例外處理
+│   └── common/                 # ApiResponse、PageResponse、ErrorCode、例外處理、TraceIdFilter
 ├── src/main/resources/
 │   ├── application.yml
 │   └── db/migration/           # Flyway
@@ -424,6 +469,12 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 | `permissions: contents: read` | 最小權限；fork PR 的 token 也唯讀，降低風險 |
 | `concurrency`＋`cancel-in-progress` | 連續 push 只留最新 run，省 runner 與等待時間 |
 | Surefire 報告用 `if: always()` 上傳 | 測試失敗時仍能下載報告排查，不必重跑 |
+| 自訂 `TraceIdFilter`（不引入 Micrometer Tracing） | 單體服務零額外依賴即可有 traceId；多服務再上 W3C `traceparent`／spanId |
+| 外部 `X-Trace-Id` 要驗格式 | 方便追蹤又防 CRLF log injection、超長字串 |
+| traceId 放 MDC 並在 `finally` remove | 執行緒池重用時不污染下一個 request |
+| 開 `percentiles-histogram.http.server.requests` | 才能用 `histogram_quantile` 算 P95／P99；成本是 bucket series 增加 |
+| metrics 加 `application` tag | 多服務彙整時可區分來源 |
+| runtime 不放 JDK 工具 | JRE image 小、攻擊面小；排查改用本機 JDK／debug image／Actuator |
 
 ## 已知限制與後續
 
@@ -447,7 +498,10 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 - image 基底使用 rolling tag（未 pin digest），正式環境應鎖定版本
 - `docker-compose.yml` 的密碼為練習用固定值，正式環境需外部化
 - `/actuator/health` 目前 `show-details: always`，正式環境應關閉
+- `/actuator/prometheus` 未認證且含 JVM／DB 指標；正式環境應限制在內網或加認證
+- 尚未架 Prometheus server／Grafana／告警規則，只有應用端暴露指標
+- traceId 僅單體、無分散式追蹤（spanId／`traceparent`）與結構化 JSON log
 
 ## 相關文件
 
-- [`docs/notes.md`](docs/notes.md)：技術問答總筆記（Java／Spring 基礎、狀態機與樂觀鎖、稽核與隔離、Redis 快取與失效、SQL 效能實測、給付冪等與併發、容器化與 Compose、踩坑速查）
+- [`docs/notes.md`](docs/notes.md)：技術問答總筆記（Java／Spring 基礎、狀態機與樂觀鎖、稽核與隔離、Redis 快取與失效、SQL 效能實測、給付冪等與併發、容器化與 Compose、CI/CD 與 PR 流程、可觀測性與 JVM 排查、踩坑速查）

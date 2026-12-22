@@ -31,3 +31,8 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### JVM diagnostics ###
+*.jfr
+*.hprof
+threaddump*.txt
