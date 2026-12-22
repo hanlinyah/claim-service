@@ -5,10 +5,10 @@
 保險理賠案件服務。以理賠案件為主線的 Spring Boot 後端練習專案。
 
 以「理賠案件」為主線，逐步實作 CRUD、分頁與索引、狀態機、併發派案、稽核、Redis 快取、
-冪等給付、Docker 與 CI。每個階段都附測試與筆記，方便回顧設計決策。
+冪等給付、Docker、CI 與可觀測性。每個階段都附測試與筆記，方便回顧設計決策。
 
-- 目前進度：Week 3 D15–D19 完成（給付冪等與併發、multi-stage Dockerfile、Compose 全棧與 healthcheck、GitHub Actions CI、Prometheus 指標與 traceId）
-- 版本：`v0.2.0`（Week 2 基線；Week 3 進行中）
+- 目前進度：Week 3 完成（給付冪等與併發、multi-stage Dockerfile、Compose 全棧、GitHub Actions CI、Prometheus 與 traceId、架構圖／ERD）
+- 版本：`v0.3.0`（Week 3 基線；63 支測試）
 
 ## 技術棧
 
@@ -27,18 +27,27 @@
 
 ## 架構
 
-```
-Client
-  │ HTTP / JSON
-  ▼
-ClaimController ── 只負責 HTTP 語意（201 + Location、200、錯誤交給 advice）
-  ├── GET /{id} ──▶ ClaimCacheService ── cache-aside（Redis；miss 才回源）
-  ├── POST /{id}/payout ──▶ PayoutService ── 冪等鍵、TransactionTemplate、併發仲裁
-  └── 其餘 ──────▶ ClaimService ──────── 交易邊界（@Transactional）、業務規則、組 DTO
-                        ├── ClaimRepository ── Spring Data JPA
-                        └── ClaimMapper ────── Claim → ClaimResponse
-  ▼
-MySQL 8.4（schema 由 Flyway 管理）
+```mermaid
+flowchart LR
+    Client([Client]) -->|"HTTP / JSON"| Filter["TraceIdFilter<br/>X-Trace-Id · MDC"]
+    Filter --> Controller["ClaimController<br/>HTTP 語意"]
+    Controller -->|"GET /claims/{id}"| Cache["ClaimCacheService<br/>cache-aside"]
+    Cache -->|"命中"| Redis[("Redis 7.4")]
+    Cache -->|"未命中／Redis 例外降級"| Service["ClaimService<br/>@Transactional 交易邊界"]
+    Controller -->|"POST /claims/{id}/payout"| Payout["PayoutService<br/>Idempotency-Key · TransactionTemplate"]
+    Controller -->|"其他 API"| Service
+    Service --> Audit["ClaimAuditRepository"]
+    Service --> Repo["ClaimRepository"]
+    Payout --> PayoutRepo["ClaimPayoutRepository"]
+    Payout -->|"changeStatus(PAID)"| Service
+    Repo --> MySQL[("MySQL 8.4<br/>Flyway")]
+    Audit --> MySQL
+    PayoutRepo --> MySQL
+    Service -. "發布事件" .-> Event["ClaimChangedEvent"]
+    Event -. "AFTER_COMMIT 失效" .-> Evict["ClaimCacheEvictionListener"]
+    Evict -. "刪 key" .-> Redis
+    Actuator["Actuator · Micrometer"] -. "指標" .-> Service
+    Prometheus["Prometheus scrape"] -->|"/actuator/prometheus"| Actuator
 ```
 
 設計原則：
@@ -47,6 +56,71 @@ MySQL 8.4（schema 由 Flyway 管理）
 - **對外只回 DTO**：`open-in-view=false`，entity 離開 Service 即 detached，
   lazy 關聯不會在序列化時爆掉，API 契約也不被 DB schema 綁死。
 - **錯誤回應一致**：所有錯誤都由 `GlobalExceptionHandler` 轉成同一個 envelope。
+- **橫切關注點用 Filter**：traceId 在 `TraceIdFilter` 統一產生／驗證並寫入 MDC，業務程式碼不用理會。
+
+### 給付冪等流程
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant P as PayoutService
+    participant S as ClaimService
+    participant DB as MySQL
+    C->>P: POST /claims/{id}/payout<br/>Idempotency-Key
+    P->>P: 驗證 key 格式；交易外查案件與既有給付
+    alt 尚未給付（APPROVED）
+        P->>DB: TransactionTemplate 開啟交易
+        P->>DB: INSERT claim_payout（flush，unique 仲裁贏家）
+        P->>S: changeStatus(PAID)
+        S->>DB: UPDATE claim（version+1）、INSERT claim_audit
+        DB-->>P: commit
+        P-->>C: 200 PayoutResponse
+    else 同 key 重放
+        P-->>C: 200 回放第一次 payoutId／amount／paidAt
+    else 不同 key
+        P-->>C: 409 CLAIM_ALREADY_PAID
+    end
+```
+
+### ERD
+
+```mermaid
+erDiagram
+    CLAIM ||--o{ CLAIM_AUDIT : "claim_id（邏輯關聯，無 FK）"
+    CLAIM ||--o| CLAIM_PAYOUT : "claim_id（UNIQUE）"
+
+    CLAIM {
+        BIGINT id PK
+        VARCHAR claim_no UK "uk_claim_claim_no"
+        VARCHAR policy_no
+        VARCHAR claimant_name
+        DECIMAL claim_amount "DECIMAL(15,2)"
+        VARCHAR status "SUBMITTED/UNDER_REVIEW/APPROVED/REJECTED/PAID"
+        VARCHAR assignee "nullable"
+        BIGINT version "樂觀鎖"
+        DATETIME created_at "idx(status, created_at)、idx(created_at)"
+        DATETIME updated_at
+    }
+    CLAIM_AUDIT {
+        BIGINT id PK
+        BIGINT claim_id "idx(claim_id, id)，無 FK"
+        VARCHAR action "STATUS_CHANGED/ASSIGNED/PAID"
+        VARCHAR from_status "nullable"
+        VARCHAR to_status "nullable"
+        VARCHAR assignee "nullable"
+        VARCHAR actor
+        DATETIME created_at
+    }
+    CLAIM_PAYOUT {
+        BIGINT id PK
+        BIGINT claim_id UK "uk_claim_payout_claim"
+        VARCHAR idempotency_key "uk_claim_payout_idem(claim_id, key)"
+        DECIMAL amount "DECIMAL(15,2)"
+        VARCHAR status "COMPLETED"
+        DATETIME paid_at
+    }
+```
 
 ## API
 
@@ -287,7 +361,7 @@ docker compose logs --tail 30 app | grep drill-trace-0001
 ### JVM 排查
 
 - runtime image `eclipse-temurin:21-jre-jammy` 是 **JRE**，沒有 `jcmd`／`jstack`／`jfr`（只有 `java`）。
-- 排查演練用本機 JDK 21 跑 `java -jar target/claim-service-0.2.0.jar`，再以 `jcmd <pid>` 操作：
+- 排查演練用本機 JDK 21 跑 `java -jar target/claim-service-0.3.0.jar`，再以 `jcmd <pid>` 操作：
   - `jcmd -l`、`jcmd <pid> VM.version`、`jcmd <pid> VM.flags`
   - `jcmd <pid> GC.heap_info`（G1 total／used、Metaspace）
   - `jcmd <pid> Thread.print`（＝`jstack <pid>`；沒有 `Thread_info` 這個命令）

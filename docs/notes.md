@@ -2,7 +2,7 @@
 
 > 以問答整理本專案的設計取捨、原理與實測數據，適合通勤或零碎時間閱讀。
 > 每題先自己想一遍，再對照「重點」、「延伸討論」與「常見誤解」。
-> 對應版本：`v0.2.0` 基線＋W3 D15 給付冪等、D16 容器化、D17 Compose 全棧、D18 GitHub Actions CI、D19 可觀測性與 JVM 排查（Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-23。
+> 對應版本：`v0.3.0`（W3 完成：D15 給付冪等、D16 容器化、D17 Compose 全棧、D18 GitHub Actions CI、D19 可觀測性與 JVM 排查；Java 21、Spring Boot 4.2、MySQL 8.4、Redis 7.4）；最後更新 2026-12-23。
 
 ---
 
@@ -1655,6 +1655,7 @@ USER app
 **重點**
 
 - `jstack -l <pid>` ≈ `jcmd <pid> Thread.print -l`：列出每個執行緒狀態（`RUNNABLE`／`WAITING`／`TIMED_WAITING`／`BLOCKED`）、stack、locked synchronizers，並自動偵測 deadlock。
+- 實測 `Thread.print`：31 個執行緒；`Reference Handler`（`RUNNABLE`，等 native pending list）、`Finalizer`（`WAITING (on object monitor)`）、`Signal Dispatcher`／`Attach Listener`（`RUNNABLE`）；加 `-l` 後每個執行緒多出 `Locked ownable synchronizers: - None`。
 - 常見判讀：
   - `WAITING (parking)` 停在 `ThreadPoolExecutor.getTask` → 閒置 worker
   - `BLOCKED` 等 monitor → 鎖競爭
@@ -1715,6 +1716,7 @@ USER app
 | `VM.version` | OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS |
 | `VM.flags` | `-XX:+UseG1GC`、`-XX:MaxHeapSize=6362759168`（本機）、`-XX:+UseCompressedOops` |
 | `GC.heap_info` | G1 heap total 221,184K／used 148,669K；Metaspace used 92,254K |
+| `Thread.print` | 31 個執行緒；Reference Handler／Finalizer／Signal Dispatcher／Attach Listener；`-l` 多 `Locked ownable synchronizers: - None`（`threaddump*.txt` 已 gitignore） |
 | JFR | `JFR.start name=drill duration=30s settings=profile` → `drill.jfr` 368,229 bytes；`JFR.check` 於結束後回 `No available recordings.` |
 | 容器限制 | `eclipse-temurin:21-jre-jammy` 只有 `java`，無 `jcmd`／`jstack`／`jfr`；演練於本機 JDK process |
 | 踩坑 | `jcmd <pid> Thread_info` → `Unknown diagnostic command`（應用 `Thread.print`）；`drill.jfr` 誤入 commit，已移除並加 `.gitignore` |
