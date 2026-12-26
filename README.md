@@ -311,7 +311,7 @@ docker compose start app
 
 ## CI（Week 3 D18）
 
-GitHub Actions：`.github/workflows/ci.yml`，在 `ubuntu-latest` 上以 JDK 21 跑 `./mvnw -B verify`（單元＋整合測試 59 支）。
+GitHub Actions：`.github/workflows/ci.yml`，在 `ubuntu-latest` 上以 JDK 21 跑 `./mvnw -B verify`（單元＋整合測試 63 支）。
 
 | 項目 | 設計 |
 |---|---|
@@ -397,7 +397,7 @@ curl.exe http://localhost:8080/actuator/health
 ## 測試
 
 ```bash
-./mvnw -B verify              # 全部（59 支）
+./mvnw -B verify              # 全部（63 支）
 ./mvnw -B -Dtest=ClaimServiceTest test
 ./mvnw -B -Dtest=ClaimApiIntegrationTest#search_filtersByStatus test
 ```
@@ -410,6 +410,7 @@ curl.exe http://localhost:8080/actuator/health
   - `ClaimServiceTest`：純單元測試（Mockito，不啟動 Spring，毫秒級）
   - `ClaimStatusTest`：狀態機轉換表（純單元）
   - `ClaimAssignmentTest`：派案 domain 規則（純單元）
+  - `TraceIdFilterTest`：traceId 傳入合法值／缺省產生／非法替換／例外仍清 MDC（純單元）
   - `ClaimApiIntegrationTest`：`@SpringBootTest` + MockMvc + 真 MySQL + Redis（HTTP 語意、序列化、交易）
   - `ClaimRepositoryTest`：真 MySQL 的約束驗證（unique key、DECIMAL scale）
   - `ClaimOptimisticLockTest`：detached 快照的版本衝突（真 MySQL，刻意不加外層交易）
@@ -454,6 +455,42 @@ docker compose down -v
 docker compose up -d
 ```
 
+## 實測數據總表（`v0.3.0`）
+
+### 測試與併發
+
+| 項目 | 結果 |
+|---|---|
+| `./mvnw -B verify` | 63 支全綠（15 個測試類別；單元＋Testcontainers 整合） |
+| CI | GitHub Actions `ubuntu-latest`、Temurin 21；PR 與 `master` push run 皆 success（PR #1–#5） |
+| 併發派案（樂觀鎖） | 10 threads → 1 成功、9 個 `ObjectOptimisticLockingFailureException`／`CONCURRENT_UPDATE` |
+| 給付冪等：同 key 10 threads | 全部成功且同一 `payoutId`／`paidAt`；`claim_payout` 1 筆、稽核 3 筆、`version=3` |
+| 給付冪等：不同 key 10 threads | 1 成功、9 個 `CLAIM_ALREADY_PAID`；`claim_payout` 仍 1 筆 |
+| 稽核 rollback | 業務失敗（非法轉移／樂觀鎖）不留稽核紀錄 |
+
+### 效能與容器
+
+| 項目 | 結果 |
+|---|---|
+| 複合索引 `(status, created_at)`（5 萬筆） | 129 ms → 3.49 ms（讀取 50,000＋filesort → 20，約 37 倍） |
+| 深分頁 offset（1 萬筆 offset 9900） | 7.3 ms；keyset `0.13 ms`（約 57 倍，實驗驗證、列表 API 仍 offset） |
+| `policy_no` 索引實驗 | 3.84 ms → 0.07 ms（量完即刪） |
+| Docker image | 約 356 MB；builder `maven:3.9-eclipse-temurin-21`、runtime `eclipse-temurin:21-jre-jammy`；non-root `uid=1001` |
+| 只改 `src` 重新 `package` | 5.8 s（依賴層命中 cache） |
+| Compose 容器記憶體 | `mem_limit 512m`＋`MaxRAMPercentage=75` → heap 384 MiB；實際 309.4 MiB／512 MiB（60.43%） |
+| 啟動／關閉 | 啟動 8.259 s；graceful shutdown log `Commencing` → `complete`（JPA／Hikari 依序關閉） |
+
+### 可觀測性與 JVM
+
+| 項目 | 結果 |
+|---|---|
+| `/actuator/prometheus` | `jvm_memory_used_bytes`（Eden 4.8 MB、Tenured 35 MB、Metaspace 95 MB）、`http_server_requests_seconds_count`＋histogram bucket |
+| traceId | `X-Trace-Id: drill-trace-0001` → 回應 header 同值、log `WARN [traceId=drill-trace-0001] ... invalid request parameter: status=FOO` |
+| `jcmd VM.flags`（本機） | `-XX:+UseG1GC`、`MaxHeapSize=6362759168`（依宿主機；容器內為 384 MiB） |
+| `jcmd GC.heap_info` | G1 total 221,184K／used 148,669K；Metaspace used 92,254K |
+| `jcmd Thread.print` | 31 threads；`-l` 顯示 `Locked ownable synchronizers: - None` |
+| JFR | `JFR.start duration=30s settings=profile` → `drill.jfr` 368,229 bytes（已加入 `.gitignore`） |
+
 ## 目錄結構
 
 ```
@@ -462,7 +499,8 @@ claim-service/
 │   └── workflows/
 │       └── ci.yml              # GitHub Actions（push master／PR master）
 ├── docs/
-│   └── notes.md                # 技術問答總筆記（原理、設計取捨、實測數據、踩坑速查）
+│   ├── notes.md                # 技術問答總筆記（原理、設計取捨、實測數據、踩坑速查）
+│   └── demo.md                 # 專案導覽（3／5 分鐘）、Live Demo 指令、常見追問
 ├── http/
 │   └── create-claim.json       # UTF-8 測試 payload
 ├── src/main/java/com/example/claim/
@@ -556,7 +594,7 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 - `X-Actor` 尚未接驗證，可任意偽造；稽核尚無查詢 API 與保留政策
 - client 尚未帶 `expectedVersion`；樂觀鎖只防同時寫入，不防「根據舊畫面做的決定」
 - 換人／取消派案尚未實作（目前重複派案一律 409）
-- `claimNo` 以 UUID 產生，不可排序、無業務語意（Week 3）
+- `claimNo` 以 UUID 產生，不可排序、無業務語意
 - 快取失效仍有讀寫競態窗口（延遲雙刪／版本號未做），最長由 TTL 5 分鐘收斂
 - 快取刪除失敗只記 warn 並靠 TTL，尚無 outbox／binlog 補償
 - 熱門 key 擊穿（single-flight／邏輯過期）尚未處理；列表查詢未快取
@@ -564,7 +602,7 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 - 給付僅標記 `COMPLETED`，尚無真實金流／出款檔或沖正（退款）流程
 - `claim_payout` 的 idempotency key 永久保留、無過期清理；未來 request 若有 body 需再比對 request hash
 - 給付端目前沒有查詢 API（只能用 claim 狀態判斷是否已給付）
-- 列表查詢使用 offset 分頁，深頁面成本 O(offset)；keyset／cursor 分頁未實作（W3）
+- 列表查詢使用 offset 分頁，深頁面成本 O(offset)；keyset／cursor 分頁僅實驗驗證、尚未上線
 - 無 CD／自動部署與 staging 環境；CI 僅 build＋test，尚無 coverage 門檻與靜態分析
 - 無 OpenAPI 文件（Week 4）
 - Compose 的 healthcheck 只標記狀態，不會自動重啟 unhealthy 容器；正式環境需 orchestrator 的 readiness／liveness probe
@@ -579,3 +617,4 @@ claimdb -e "SELECT id, claim_no, claimant_name, status FROM claim LIMIT 5"
 ## 相關文件
 
 - [`docs/notes.md`](docs/notes.md)：技術問答總筆記（Java／Spring 基礎、狀態機與樂觀鎖、稽核與隔離、Redis 快取與失效、SQL 效能實測、給付冪等與併發、容器化與 Compose、CI/CD 與 PR 流程、可觀測性與 JVM 排查、踩坑速查）
+- [`docs/demo.md`](docs/demo.md)：3 分鐘／5 分鐘專案導覽講稿、Live Demo 指令與常見追問速查
